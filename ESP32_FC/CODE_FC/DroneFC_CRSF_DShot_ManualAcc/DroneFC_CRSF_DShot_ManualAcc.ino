@@ -81,7 +81,7 @@
 
 // ---- Chân MTF-01 (UART1) ---------------------------------------------------
 // Micoair MTF-01: module ToF + Optical Flow.
-// Cấu hình module dùng MicoLink, UART 115200 baud, 8N1; chỉ dùng telemetry.
+// Micoair MTF-01: module ToF + Optical Flow (Giao thức MSPv2, UART 115200 baud, 8N1).
 #define PIN_MTF_RX 4  // UART1 RX — nối tới TX của MTF-01
 #define PIN_MTF_TX 13 // UART1 TX — dự phòng (không dùng hiện tại)
 
@@ -197,7 +197,7 @@ const float I_LIM_CLIMB = 700.0f, P_LIM_CLIMB = 200.0f;
 // #define DEBUG_ATTITUDE      // góc hiện tại so với góc mong muốn
 // #define DEBUG_RATE          // tốc độ góc mong muốn so với thực tế
 // #define DEBUG_ALTITUDE      // độ cao và tốc độ lên xuống sau KF
-// #define DEBUG_MTF           // khoảng cách và optical flow MTF-01
+ #define DEBUG_MTF           // khoảng cách và optical flow MTF-01
 // #define DEBUG_RC            // giá trị các kênh tay điều khiển
 // #define DEBUG_ACC_OFFSET    // để kiểm tra kết quả bù lệch (drone phẳng: X~0, Y~0, Z~1)
 // #define DEBUG_LOOP_TIME     // chu kì vòng điều khiển, phải luôn ~2000 us
@@ -240,6 +240,8 @@ bool shared_baro_new = false;
 SemaphoreHandle_t mtx_mtf;
 MtfData shared_mtf = {};
 uint32_t shared_mtf_sample_ms = 0;
+bool shared_mtf_range_new = false;
+bool shared_mtf_flow_new = false;
 
 // control_task ghi, baro_task và rc_task đọc
 float tlm_roll_deg, tlm_pitch_deg;
@@ -365,16 +367,35 @@ void mtf_publish_sample()
   {
     shared_mtf.distance_m = mtf_get_distance_m();
     shared_mtf.distance_cm = mtf_get_distance_cm();
+    shared_mtf.range_quality = mtf_get_distance_strength();
     shared_mtf.strength = mtf_get_distance_strength();
     shared_mtf.precision = mtf_get_precision();
     shared_mtf.tof_status = mtf_get_tof_status();
     shared_mtf.flow_status = mtf_get_flow_status();
     shared_mtf.sensor_time_ms = mtf_get_sample_ms();
     shared_mtf.frame_count = mtf_get_frame_count();
+    shared_mtf.range_frame_count = mtf_get_range_frame_count();
+    shared_mtf.flow_frame_count = mtf_get_flow_frame_count();
     shared_mtf.error_count = mtf_get_error_count();
     shared_mtf.flow_x_raw = mtf_get_flow_x_raw();
     shared_mtf.flow_y_raw = mtf_get_flow_y_raw();
     shared_mtf.flow_quality = mtf_get_flow_quality();
+    shared_mtf.last_range_time_us = mtf_get_last_range_us();
+    shared_mtf.last_flow_time_us = mtf_get_last_flow_us();
+    shared_mtf.flow_dt_sec = mtf_get_flow_dt_sec();
+    shared_mtf.flow_dt_warning = mtf_get_flow_dt_warning();
+
+    if (mtf_has_new_range()) {
+      shared_mtf.is_new_range = true;
+      shared_mtf_range_new = true;
+      mtf_clear_new_range();
+    }
+    if (mtf_has_new_flow()) {
+      shared_mtf.is_new_flow = true;
+      shared_mtf_flow_new = true;
+      mtf_clear_new_flow();
+    }
+
     shared_mtf.distance_valid = mtf_is_distance_valid();
     shared_mtf_sample_ms = mtf_get_receive_ms();
     xSemaphoreGive(mtx_mtf);
@@ -455,12 +476,16 @@ void debug_print()
 #endif
 
 #ifdef DEBUG_MTF
-  Serial.printf("[MTF] cm:%.1f range_fresh:%d age_ms:%lu strength:%u precision:%u tof_status:%u flow_x_raw:%d flow_y_raw:%d quality:%u flow_status:%u frames:%lu errors:%lu \r\n",
-                tlm_mtf.distance_cm, tlm_mtf_valid,
-                (unsigned long)(millis() - tlm_mtf_sample_ms), tlm_mtf.strength,
-                tlm_mtf.precision, tlm_mtf.tof_status, tlm_mtf.flow_x_raw,
-                tlm_mtf.flow_y_raw, tlm_mtf.flow_quality, tlm_mtf.flow_status,
-                (unsigned long)tlm_mtf.frame_count, (unsigned long)tlm_mtf.error_count);
+  uint32_t age_rng_ms = (tlm_mtf.last_range_time_us > 0) ? 
+                        (uint32_t)((esp_timer_get_time() - tlm_mtf.last_range_time_us) / 1000ULL) : 9999;
+  uint32_t age_flow_ms = (tlm_mtf.last_flow_time_us > 0) ? 
+                         (uint32_t)((esp_timer_get_time() - tlm_mtf.last_flow_time_us) / 1000ULL) : 9999;
+  Serial.printf("[MTF] ToF:%5.1fcm (q:%3u, age:%lums) | Flow: X=%+6ld Y=%+6ld (q:%3u, dt:%4.1fms, w:%d, age:%lums) | Cnt R:%lu F:%lu Err:%lu\r\n",
+                tlm_mtf.distance_cm, tlm_mtf.range_quality, (unsigned long)age_rng_ms,
+                (long)tlm_mtf.flow_x_raw, (long)tlm_mtf.flow_y_raw, tlm_mtf.flow_quality,
+                tlm_mtf.flow_dt_sec * 1000.0f, tlm_mtf.flow_dt_warning, (unsigned long)age_flow_ms,
+                (unsigned long)tlm_mtf.range_frame_count, (unsigned long)tlm_mtf.flow_frame_count,
+                (unsigned long)tlm_mtf.error_count);
 #endif
 
 #ifdef DEBUG_RC

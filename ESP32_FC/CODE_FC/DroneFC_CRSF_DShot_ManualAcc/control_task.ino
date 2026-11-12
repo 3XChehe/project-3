@@ -231,7 +231,16 @@ void mtf_fetch_shared() {
   if (xSemaphoreTake(mtx_mtf, 0) == pdTRUE) {
     mtf_local = shared_mtf;
     mtf_local_sample_ms = shared_mtf_sample_ms;
+    // Consume cờ mẫu mới: hạ cờ trong shared_mtf ngay sau khi control_task nhận dữ liệu
+    shared_mtf.is_new_range = false;
+    shared_mtf.is_new_flow = false;
+    shared_mtf_range_new = false;
+    shared_mtf_flow_new = false;
     xSemaphoreGive(mtx_mtf);
+  } else {
+    // Không lấy được mutex trong chu kỳ 2ms này: không có mẫu mới
+    mtf_local.is_new_range = false;
+    mtf_local.is_new_flow = false;
   }
   mtf_healthy = mtf_local.distance_valid &&
       uint32_t(millis() - mtf_local_sample_ms) <= 200U;

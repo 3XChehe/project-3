@@ -14,7 +14,9 @@
 #define DRONEFC_TYPES_H
 
 #include <stdint.h>
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
 #include <driver/rmt.h>
+#endif
 
 // Các kiểu dữ liệu dùng chung phải nằm trong header, không để trong file .ino.
 // Lý do: Arduino tự sinh prototype cho mọi hàm rồi chèn lên đầu sketch. Nếu
@@ -57,16 +59,32 @@ struct CrsfChannels {
   bool     failsafe;  // true khi receiver báo failsafe
 };
 
-// Dữ liệu từ module MTF-01 (ToF + Optical Flow)
+// Dữ liệu từ module MTF-01 (ToF + Optical Flow) theo chuẩn giao thức MSPv2
 struct MtfData {
-  float distance_m;         // khoảng cách ToF (mét)
-  float distance_cm;        // khoảng cách ToF (cm)
-  uint8_t strength, precision, tof_status;
-  int16_t flow_x_raw;       // Giá trị thô; đơn vị và chiều chưa xác minh
-  int16_t flow_y_raw;
-  uint8_t flow_quality, flow_status;
-  uint32_t sensor_time_ms, frame_count, error_count;
-  bool distance_valid;      // chỉ kiểm tra tuổi mẫu và phạm vi
+  float distance_m;            // khoảng cách ToF (mét)
+  float distance_cm;           // khoảng cách ToF (cm)
+  uint8_t range_quality;       // chất lượng ToF (0-255) từ gói 0x1F01 (MSP2_CMD_RANGEFINDER)
+  int32_t flow_x_raw;          // Giữ nguyên int32_t theo chuẩn MSPv2 (không ép kiểu int16_t)
+  int32_t flow_y_raw;          // Giữ nguyên int32_t theo chuẩn MSPv2 (không ép kiểu int16_t)
+  uint8_t flow_quality;        // chất lượng Optical Flow (0-255) từ gói 0x1F02
+  uint64_t last_range_time_us; // Timestamp microsecond của Range (esp_timer_get_time)
+  uint64_t last_flow_time_us;  // Timestamp microsecond của Flow (esp_timer_get_time)
+  float flow_dt_sec;           // Khoảng thời gian dt thực tế giữa 2 frame flow (giây)
+  bool is_new_range;           // Cờ mẫu mới Rangefinder (0x1F01)
+  bool is_new_flow;            // Cờ mẫu mới Optical Flow (0x1F02)
+  bool flow_dt_warning;        // Cờ cảnh báo dt bất thường (<0.005s hoặc >0.1s)
+
+  // Trường tương thích ngược & telemetry
+  uint8_t strength;            // alias tương thích cho range_quality
+  uint8_t precision;
+  uint8_t tof_status;
+  uint8_t flow_status;
+  uint32_t sensor_time_ms;
+  uint32_t frame_count;        // Tổng số frame nhận được
+  uint32_t range_frame_count;  // Số frame Rangefinder nhận được
+  uint32_t flow_frame_count;   // Số frame Optical Flow nhận được
+  uint32_t error_count;
+  bool distance_valid;         // ToF hợp lệ về tuổi mẫu và khoảng cách
 };
 
 #endif

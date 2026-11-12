@@ -2,6 +2,7 @@
 // Chi dung telemetry / log; chua tham gia vao vong dieu khien bay kin.
 #include <Arduino.h>
 #include <HardwareSerial.h>
+#include <esp_timer.h>
 
 #ifndef PIN_MTF_RX
 #define PIN_MTF_RX 4 
@@ -13,7 +14,7 @@
 #define MTF_BAUDRATE 115200
 #define MTF_TIMEOUT_MS 200
 #define MTF_PARTIAL_TIMEOUT_MS 50
-#define MTF_MAX_BYTES_PER_UPDATE 256
+#define MTF_MAX_BYTES_PER_UPDATE 512
 
 // MicoLink protocol defines
 #define MTF_MICOLINK_START 0xEF
@@ -26,27 +27,35 @@
 #define MSP2_CMD_OPTICAL_FLOW 0x1F02
 
 #define MTF_MAX_PAYLOAD 64
-#define MTF_BUF_SIZE 256
+#define MTF_BUF_SIZE 512
 
 HardwareSerial mtf_uart(1);
 
 static uint8_t mtf_buf[MTF_BUF_SIZE];
-static uint8_t mtf_buf_len = 0;
+static uint16_t mtf_buf_len = 0;
 static uint32_t mtf_partial_last_ms = 0;
 static uint32_t mtf_distance_mm = 0;
 static uint32_t mtf_sample_ms = 0; // Sensor's time_ms, not ESP32 millis().
 static uint8_t mtf_dist_strength = 0;
 static uint8_t mtf_precision = 0;
 static uint8_t mtf_tof_status = 0;
-static int16_t mtf_flow_x = 0;
-static int16_t mtf_flow_y = 0;
+static int32_t mtf_flow_x = 0;     // int32_t theo chuan MSPv2
+static int32_t mtf_flow_y = 0;     // int32_t theo chuan MSPv2
 static uint8_t mtf_flow_qual = 0;
 static uint8_t mtf_flow_status = 0;
 static uint32_t mtf_last_frame_ms = 0;
 static uint32_t mtf_last_range_ms = 0;
 static uint32_t mtf_last_flow_ms = 0;
+static uint64_t mtf_last_range_us = 0;
+static uint64_t mtf_last_flow_us = 0;
+static float mtf_flow_dt_sec = 0.02f;   // dt giua 2 frame flow (giay)
+static bool mtf_flow_dt_warning = false; // Canh bao dt bat thuong (<0.005s hoac >0.1s)
+static bool mtf_new_range = false;       // Co mau moi Rangefinder (0x1F01)
+static bool mtf_new_flow = false;        // Co mau moi Optical Flow (0x1F02)
 static bool mtf_has_frame = false;
 static uint32_t mtf_frame_count = 0;
+static uint32_t mtf_range_frame_count = 0;
+static uint32_t mtf_flow_frame_count = 0;
 static uint32_t mtf_error_count = 0;
 static uint8_t mtf_detected_protocol = 0; // 0 = none, 1 = MSPv2, 2 = MicoLink
 
@@ -55,7 +64,7 @@ struct MtfCalibration {
     bool collecting, gap, invalid_range;
     uint32_t count, first_ms, last_ms;
     double sum_x, sum_y, sum_x2, sum_y2, sum_distance;
-    int16_t min_x, max_x, min_y, max_y;
+    int32_t min_x, max_x, min_y, max_y;
     uint32_t min_distance, max_distance;
 };
 static MtfCalibration mtf_cal = {};
@@ -111,14 +120,14 @@ static uint32_t mtf_read_u32(const uint8_t *p)
 }
 
 // Retain the suffix after an invalid candidate.
-static void mtf_discard_prefix(uint8_t count)
+static void mtf_discard_prefix(uint16_t count)
 {
     if (count >= mtf_buf_len) {
         mtf_buf_len = 0;
         return;
     }
     mtf_buf_len -= count;
-    for (uint8_t i = 0; i < mtf_buf_len; ++i)
+    for (uint16_t i = 0; i < mtf_buf_len; ++i)
         mtf_buf[i] = mtf_buf[i + count];
 }
 
@@ -181,30 +190,53 @@ static bool mtf_parse_buffer(uint32_t now, bool expired)
             const uint8_t *p = mtf_buf + MSP2_HEADER_SIZE;
             if (cmd == MSP2_CMD_RANGEFINDER && payload_len >= 5)
             {
+                uint64_t now_us = esp_timer_get_time();
                 // p[0]: quality (0-255), p[1..4]: distance (mm, int32 little-endian)
                 mtf_dist_strength = p[0];
                 int32_t d = (int32_t)mtf_read_u32(p + 1);
                 if (d >= 0) mtf_distance_mm = (uint32_t)d;
+                else mtf_distance_mm = 0;
                 mtf_tof_status = (p[0] > 0 ? 1 : 0);
                 mtf_precision = p[0];
                 mtf_sample_ms = now;
                 mtf_last_frame_ms = now;
                 mtf_last_range_ms = now;
+                mtf_last_range_us = now_us;
+                mtf_new_range = true;
                 mtf_has_frame = true;
+                ++mtf_range_frame_count;
                 ++mtf_frame_count;
                 got_frame = true;
             }
             else if (cmd == MSP2_CMD_OPTICAL_FLOW && payload_len >= 9)
             {
+                uint64_t now_us = esp_timer_get_time();
                 // p[0]: quality, p[1..4]: motionX (int32), p[5..8]: motionY (int32)
                 mtf_flow_qual = p[0];
-                mtf_flow_x = (int16_t)(int32_t)mtf_read_u32(p + 1);
-                mtf_flow_y = (int16_t)(int32_t)mtf_read_u32(p + 5);
+                mtf_flow_x = (int32_t)mtf_read_u32(p + 1);
+                mtf_flow_y = (int32_t)mtf_read_u32(p + 5);
                 mtf_flow_status = (p[0] > 0 ? 1 : 0);
                 mtf_sample_ms = now;
                 mtf_last_frame_ms = now;
                 mtf_last_flow_ms = now;
+
+                // Tinh khoang thoi gian dt_flow bang us voi esp_timer_get_time()
+                float dt = 0.0f;
+                if (mtf_last_flow_us > 0) {
+                    dt = (float)(now_us - mtf_last_flow_us) * 1e-6f;
+                }
+                bool dt_warn = false;
+                // Loc bao ve thoi gian: dt < 0.005s (>200Hz, frame lap) hoac dt > 0.1s (>100ms)
+                if (mtf_last_flow_us == 0 || dt < 0.005f || dt > 0.1f) {
+                    dt_warn = (mtf_last_flow_us != 0);
+                    dt = 0.02f; // Gia tri danh dinh chuan 50Hz (20ms)
+                }
+                mtf_flow_dt_sec = dt;
+                mtf_flow_dt_warning = dt_warn;
+                mtf_last_flow_us = now_us;
+                mtf_new_flow = true;
                 mtf_has_frame = true;
+                ++mtf_flow_frame_count;
                 ++mtf_frame_count;
 #ifdef CALIBRATE_MTF
                 if (mtf_distance_mm >= 10)
@@ -263,20 +295,40 @@ static bool mtf_parse_buffer(uint32_t now, bool expired)
 
             if (mtf_buf[3] == MTF_MICOLINK_DATA_MSG)
             {
+                uint64_t now_us = esp_timer_get_time();
                 const uint8_t *p = mtf_buf + MTF_MICOLINK_HEADER_SIZE;
                 mtf_sample_ms = mtf_read_u32(p);
                 mtf_distance_mm = mtf_read_u32(p + 4);
                 mtf_dist_strength = p[8];
                 mtf_precision = p[9];
                 mtf_tof_status = p[10];
-                mtf_flow_x = (int16_t)mtf_read_u16(p + 12);
-                mtf_flow_y = (int16_t)mtf_read_u16(p + 14);
+                mtf_flow_x = (int32_t)(int16_t)mtf_read_u16(p + 12);
+                mtf_flow_y = (int32_t)(int16_t)mtf_read_u16(p + 14);
                 mtf_flow_qual = p[16];
                 mtf_flow_status = p[17];
                 mtf_last_frame_ms = now;
                 mtf_last_range_ms = now;
                 mtf_last_flow_ms = now;
+                mtf_last_range_us = now_us;
+
+                float dt = 0.0f;
+                if (mtf_last_flow_us > 0) {
+                    dt = (float)(now_us - mtf_last_flow_us) * 1e-6f;
+                }
+                bool dt_warn = false;
+                if (mtf_last_flow_us == 0 || dt < 0.005f || dt > 0.1f) {
+                    dt_warn = (mtf_last_flow_us != 0);
+                    dt = 0.02f;
+                }
+                mtf_flow_dt_sec = dt;
+                mtf_flow_dt_warning = dt_warn;
+                mtf_last_flow_us = now_us;
+
+                mtf_new_range = true;
+                mtf_new_flow = true;
                 mtf_has_frame = true;
+                ++mtf_range_frame_count;
+                ++mtf_flow_frame_count;
                 ++mtf_frame_count;
 #ifdef CALIBRATE_MTF
                 mtf_calibration_sample(now);
@@ -306,7 +358,7 @@ static bool mtf_process_byte(uint8_t b, uint32_t now)
 
 void mtf_init()
 {
-    mtf_uart.setRxBufferSize(256);
+    mtf_uart.setRxBufferSize(512);
     mtf_uart.begin(MTF_BAUDRATE, SERIAL_8N1, PIN_MTF_RX, PIN_MTF_TX);
     for (unsigned int i = 0; i < MTF_MAX_BYTES_PER_UPDATE && mtf_uart.available() > 0; ++i)
         mtf_uart.read();
@@ -324,8 +376,16 @@ void mtf_init()
     mtf_last_frame_ms = 0;
     mtf_last_range_ms = 0;
     mtf_last_flow_ms = 0;
+    mtf_last_range_us = 0;
+    mtf_last_flow_us = 0;
+    mtf_flow_dt_sec = 0.02f;
+    mtf_flow_dt_warning = false;
+    mtf_new_range = false;
+    mtf_new_flow = false;
     mtf_has_frame = false;
     mtf_frame_count = 0;
+    mtf_range_frame_count = 0;
+    mtf_flow_frame_count = 0;
     mtf_error_count = 0;
     mtf_detected_protocol = 0;
 }
@@ -353,14 +413,26 @@ bool mtf_update()
 float mtf_get_distance_m() { return (float)mtf_distance_mm / 1000.0f; }
 float mtf_get_distance_cm() { return (float)mtf_distance_mm / 10.0f; }
 uint8_t mtf_get_distance_strength() { return mtf_dist_strength; }
-int16_t mtf_get_flow_x_raw() { return mtf_flow_x; }
-int16_t mtf_get_flow_y_raw() { return mtf_flow_y; }
+int32_t mtf_get_flow_x_raw() { return mtf_flow_x; }
+int32_t mtf_get_flow_y_raw() { return mtf_flow_y; }
 uint8_t mtf_get_flow_quality() { return mtf_flow_qual; }
 uint8_t mtf_get_precision() { return mtf_precision; }
 uint8_t mtf_get_tof_status() { return mtf_tof_status; }
 uint8_t mtf_get_flow_status() { return mtf_flow_status; }
 uint32_t mtf_get_sample_ms() { return mtf_sample_ms; }
 uint32_t mtf_get_receive_ms() { return mtf_last_frame_ms; }
+uint64_t mtf_get_last_range_us() { return mtf_last_range_us; }
+uint64_t mtf_get_last_flow_us() { return mtf_last_flow_us; }
+float mtf_get_flow_dt_sec() { return mtf_flow_dt_sec; }
+bool mtf_get_flow_dt_warning() { return mtf_flow_dt_warning; }
+
+bool mtf_has_new_range() { return mtf_new_range; }
+void mtf_clear_new_range() { mtf_new_range = false; }
+bool mtf_has_new_flow() { return mtf_new_flow; }
+void mtf_clear_new_flow() { mtf_new_flow = false; }
+
+uint32_t mtf_get_range_frame_count() { return mtf_range_frame_count; }
+uint32_t mtf_get_flow_frame_count() { return mtf_flow_frame_count; }
 
 bool mtf_is_distance_valid()
 {
@@ -417,9 +489,9 @@ void mtf_calibrate()
     double var_x = mtf_cal.sum_x2 / mtf_cal.count - x * x;
     double var_y = mtf_cal.sum_y2 / mtf_cal.count - y * y;
     double distance = mtf_cal.sum_distance / mtf_cal.count;
-    Serial.printf("[MTF CAL] flow X mean:%.3f std:%.3f min:%d max:%d | Y mean:%.3f std:%.3f min:%d max:%d\n",
-                  x, sqrt(var_x > 0 ? var_x : 0), mtf_cal.min_x, mtf_cal.max_x,
-                  y, sqrt(var_y > 0 ? var_y : 0), mtf_cal.min_y, mtf_cal.max_y);
+    Serial.printf("[MTF CAL] flow X mean:%.3f std:%.3f min:%ld max:%ld | Y mean:%.3f std:%.3f min:%ld max:%ld\n",
+                  x, sqrt(var_x > 0 ? var_x : 0), (long)mtf_cal.min_x, (long)mtf_cal.max_x,
+                  y, sqrt(var_y > 0 ? var_y : 0), (long)mtf_cal.min_y, (long)mtf_cal.max_y);
     Serial.printf("[MTF CAL] ToF mean:%.2f mm min:%lu max:%lu | quality:%u flow_status:%u strength:%u precision:%u tof_status:%u\n",
                   distance, (unsigned long)mtf_cal.min_distance, (unsigned long)mtf_cal.max_distance,
                   mtf_flow_qual, mtf_flow_status, mtf_dist_strength, mtf_precision, mtf_tof_status);
