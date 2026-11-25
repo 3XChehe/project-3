@@ -1,11 +1,42 @@
 # BÁO CÁO PHÂN TÍCH KỸ THUẬT VÀ PHƯƠNG ÁN TRIỂN KHAI TÍCH HỢP CẢM BIẾN MTF-01 TRÊN GIAO THỨC MSPv2
-## Hệ thống: ESP32 Flight Controller (Angle + Alt Hold + Loiter)
+## Hệ thống: ESP32 Flight Controller (Angle + Alt Hold)
+
+> **Cập nhật thử nghiệm:** Chỉ có Angle và Alt Hold đang chạy; Loiter, hợp nhất ToF vào KF, bù lever arm và landing bên dưới là các đề xuất chưa triển khai hoặc chưa kiểm chứng. Nhánh bù flow/gyro và chẩn đoán ToF hiện chỉ xuất telemetry, không điều khiển. Các ngưỡng và chỉ tiêu trong phần đề xuất lịch sử không phải giới hạn an toàn được xác nhận. Chưa build firmware ESP32 hoặc kiểm tra phần cứng cho các thay đổi mới.
 
 > **Thông tin tài liệu:**
 > - **Dự án:** DroneFC_CRSF_DShot_ManualAcc
 > - **Cấu hình phần cứng:** ESP32 WROOM-32 (38-pin), ICM-20602 (SPI), BMP388 (I2C), MTF-01 (UART1 - **Giao thức MSPv2**), RP3 ELRS (CRSF - UART2), ESC GOKU G55M (DShot600), Motor RS2205 2300KV, Khung 5 inch, Pin 3S 2200mAh.
 > - **Cập nhật giao thức:** **Tập trung toàn diện vào giao thức MSPv2** (MultiWii Serial Protocol v2 - chuẩn INAV/Betaflight) đang hoạt động thực tế trên phần cứng.
 > - **Mã nguồn liên quan:** [mtf01.ino](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/mtf01.ino), [altitude_kf.ino](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/altitude_kf.ino), [control_task.ino](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/control_task.ino), [DroneFC_CRSF_DShot_ManualAcc.ino](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/DroneFC_CRSF_DShot_ManualAcc.ino), [baro_bmp388.ino](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/baro_bmp388.ino), [types.h](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/types.h), [VZ_BIAS_ANALYSIS.md](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/VZ_BIAS_ANALYSIS.md).
+
+---
+
+## Hiện trạng thử nghiệm flow và ToF
+
+- **Flow/gyro:** `control_task.ino` tính `raw / (10,5 × dt)` theo độ/giây, trừ gyro trung bình theo thời gian rồi xuất residual. Mất frame, lỗi parser, `dt` bất thường, thiếu gyro hoặc quality bằng 0 làm mẫu không hợp lệ. Scale 10,5, hướng lắp, dấu và đồng bộ thời điểm vẫn cần thử trên giá; timestamp là thời điểm parser, không phải thời điểm đo của cảm biến.
+- **ToF:** `tof_diagnostic.h` xử lý từng snapshot range mới, kiểm tra tuổi, số frame, trạng thái/quality và khoảng đo; cửa sổ median 5 mẫu và spread 5 cm dùng để báo ổn định thử nghiệm. Chiếu khoảng cách theo roll/pitch đồng bộ xấp xỉ và từ chối góc trên 25°. Đây là các ngưỡng thử, không phải hiệu chuẩn hay bảo đảm chính xác; cụm sai vẫn có thể ổn định. ToF lỗi không ngăn xuất flow/gyro.
+- **Vận tốc:** chỉ được xuất dưới nhãn thử nghiệm khi có kết quả ToF chiếu còn mới, không nằm sau frame flow. Ánh xạ trục, độ trễ, mặt phẳng và scale chưa được xác nhận; ToF và flow không đi vào KF điều khiển, PID hoặc motor.
+- **Barometer:** KF hiện tại dùng cao độ baro tương đối so với điểm khởi động, không phải khoảng cách tuyệt đối tới mặt đất. Chưa hợp nhất ToF vào KF hoặc thay đổi Alt Hold.
+
+### Kết quả đối chiếu ToF với thước
+
+Từ trial hoàn chỉnh cuối của các log Y, 8 tệp mỗi mức, giữ cả phép có gián đoạn: thước 72,5 cm → trung bình ToF 71,57 cm; 142,5 cm → 112,41 cm; 176,5 cm → 134,27 cm. Mức cao xuất hiện các cụm khác nhau; trung bình toàn nhóm không đại diện cho mỗi thời điểm. `q` trung bình lần lượt khoảng 60,2, 16,3 và 17,6 nhưng không đủ để xác định ngưỡng tin cậy chung. Các log X bị che nên không dùng để hiệu chuẩn ToF. Mốc đo thước so với mắt cảm biến chưa được xác minh.
+
+### Replay bộ lọc ToF trên log Y
+
+Replay trực tiếp `tof_diagnostic.h` với trial hoàn chỉnh cuối của 24 tệp Y, so sánh median ToF được đánh dấu `STABLE_EXPERIMENTAL` với khoảng cách thước giả định không đổi:
+
+| Thước | Mẫu stable / tổng mẫu | Mẫu stable sai tuyệt đối > 10 cm | Sai lệch trung bình của mẫu stable |
+|---|---:|---:|---:|
+| 72,5 cm | 11.794 / 11.866 (99,39%) | 0 / 11.794 (0%) | −0,93 cm |
+| 142,5 cm | 11.110 / 11.871 (93,59%) | 11.110 / 11.110 (100%) | −30,44 cm |
+| 176,5 cm | 11.177 / 13.061 (85,58%) | 11.177 / 11.177 (100%) | −46,04 cm |
+
+Các frame liên tiếp không độc lập; các tỷ lệ này mô tả log, không phải xác suất lỗi khi bay. Replay dùng thời gian xử lý bằng timestamp log, bộ đếm range tổng hợp và phát hiện gián đoạn từ seq chung cùng thay đổi crc/errors/drops; không mô phỏng latency, scheduler hay mất frame thực tế. Log không có attitude nên không kiểm tra phép chiếu hoặc vận tốc. Mốc thước so với mắt cảm biến chưa xác minh. **Ổn định thử nghiệm chỉ biểu thị cửa sổ hẹp, không chứng minh độ cao đúng; không dùng kết quả này để điều khiển.**
+
+### Kiểm chứng và giới hạn
+
+Thử đứng yên, xoay roll/pitch riêng hai chiều, rồi tịnh tiến theo thước trên giá; tháo cánh và ngắt ESC. Log từng frame, quality, timestamp, trạng thái và sai số so với tham chiếu tại nhiều vị trí, độ cao và bề mặt. Báo cả tỷ lệ mẫu bị từ chối và trường hợp cụm ổn định nhưng sai; không lấy chính dữ liệu hiệu chuẩn làm kiểm chứng độc lập. Chưa có kết quả build firmware hoặc thử nghiệm phần cứng cho nhánh này.
 
 ---
 
@@ -74,15 +105,8 @@ Thực tế trên hệ thống hiện tại, cảm biến MTF-01 đang giao ti�
      mtf_sample_ms = now; // now = millis() lúc nhận
      ```
    - Việc dùng `millis()` của ESP32 có độ phân giải thô ($1ms$) và bị méo dạng bởi độ trễ hàng đợi bộ đệm UART (Jitter dao động $10ms - 30ms$). Khoảng thời gian $\Delta t$ giữa 2 lần lấy mẫu dòng quang học bị sai lệch, dẫn tới tính sai vận tốc.
-3. **Hiện tượng ép kiểu làm mất độ chính xác (Truncation Error):**
-   - MSPv2 định nghĩa `motionX` và `motionY` là số nguyên có dấu 32-bit (`int32_t`).
-   - Tuy nhiên trong [mtf01.ino](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/mtf01.ino#L201-L202) và [types.h](file:///D:/Drone/ESP32_FC/CODE_FC/DroneFC_CRSF_DShot_ManualAcc/types.h#L65-L66), code đang ép kiểu về `int16_t`:
-     ```cpp
-     mtf_flow_x = (int16_t)(int32_t)mtf_read_u32(p + 1);
-     ```
-     Điều này tiềm ẩn nguy cơ tràn số (overflow) khi drone bay tịnh tiến nhanh hoặc quay góc gấp.
-4. **Đọc lặp dữ liệu cũ trong vòng điều khiển (Stale Polling):**
-   - `baro_task` (100Hz) đọc UART từ MTF-01. Trong khi đó, `control_task` (500Hz) gọi `mtf_fetch_shared()` ở mọi chu kỳ 2ms mà không có cờ phân biệt mẫu mới. Dữ liệu Range và Flow bị đọc lặp lại từ 5 đến 10 lần, gây kích động giả cho bộ lọc Kalman.
+3. **Kiểu dữ liệu:** `motionX` và `motionY` của MSPv2 hiện được giải mã và giữ ở dạng `int32_t`; nhánh MicoLink có định dạng riêng. Ý nghĩa và scale vật lý của raw MTF-01 vẫn cần kiểm chứng.
+4. **Mẫu mới và ghi đè:** hiện có cờ mẫu mới riêng cho range và flow, nhưng vùng chia sẻ chỉ giữ snapshot mới nhất, không phải hàng đợi. Nhiều frame trong một đợt có thể bị ghi đè; các bộ đếm và timestamp cần được theo dõi.
 
 ### 2. Giải pháp triển khai (Implementation Solution)
 - **Tách biệt hoàn toàn hai cờ mẫu mới độc lập:**
@@ -125,7 +149,7 @@ Thực tế trên hệ thống hiện tại, cảm biến MTF-01 đang giao ti�
   $$\frac{\delta \omega}{\omega} \approx \frac{\delta t}{\Delta t} = \frac{1ms}{20ms} = 5\%$$
   Nếu dùng `esp_timer_get_time()` có độ phân giải $1\mu s$:
   $$\frac{\delta \omega}{\omega} \approx \frac{1\mu s}{20000\mu s} = 0.005\%$$
-  Độ chính xác tính toán vận tốc tăng gấp **1000 lần**, loại bỏ hoàn toàn hiện tượng rung giật vi phân.
+  Đây chỉ là so sánh độ phân giải lượng tử hóa của đồng hồ, không phải độ chính xác vận tốc thực tế. Thời điểm parser xử lý gói còn chịu ảnh hưởng UART, bộ đệm và lịch task; không phải timestamp đo của cảm biến.
 
 ### 4. Kiểm thử như thế nào (Verification & Testing)
 - **Kịch bản 1: Kiểm thử giải mã song song 2 gói tin (MSPv2 Dual-stream Parsing Test)**
@@ -142,14 +166,14 @@ Thực tế trên hệ thống hiện tại, cảm biến MTF-01 đang giao ti�
 ## Vấn đề Lớn 2: Chuẩn hóa hệ trục tọa độ, Quy đổi đơn vị Pixel-sang-Vận tốc và Bù Gyro/Lever Arm
 
 ### 1. Vấn đề (Problem Statement)
-Trong chuẩn giao tiếp MSPv2, dữ liệu từ cảm biến quang lưu không phải là vận tốc thực tế tính bằng $m/s$, mà là **số đếm pixel chuyển động tích lũy ($\Delta \text{pixel}$)**:
+Trong payload MSPv2, dữ liệu quang lưu là hai số nguyên có dấu, không trực tiếp là vận tốc $m/s$. INAV xử lý chúng như lượng flow tích lũy trong frame; ý nghĩa vật lý chính xác của raw MTF-01 vẫn cần xác minh:
 1. **Nghịch đảo hệ trục thực nghiệm đo được trên MSPv2:**
    Khi kiểm tra thực tế trên giao thức MSPv2, người dùng xác nhận:
    - Tiến lên $\to$ `motionY` giảm; Lùi lại $\to$ `motionY` tăng.
    - Sang phải $\to$ `motionX` tăng; Sang trái $\to$ `motionX` giảm.
    Hệ trục này cần được ánh xạ chuẩn xác sang hệ quy chiếu thân máy (Body Frame NED: $X$ tiến, $Y$ phải, $Z$ xuống).
 2. **Thiếu hệ số tỷ lệ quy đổi (Optical Flow Scale Factor):**
-   Trong INAV, giá trị `motionX`, `motionY` từ MSPv2 được chia cho hệ số cấu hình `opflow_scale` (thường trong khoảng $10.0 - 10.5$) và chu kỳ $\Delta t$ để ra tốc độ góc quang học ($rad/s$). Code hiện tại của dự án chưa có khâu chia hệ số tỷ lệ này, dẫn đến giá trị dòng quang học bị sai lệch thang đo vật lý.
+   INAV chia `motionX/Y` cho `opflow_scale` và $\Delta t$ để được độ/giây, sau đó đổi sang rad/giây. Nhánh telemetry thử nghiệm hiện dùng scale 10,5; hệ số, trục và dấu chưa được xác nhận cho phép bay.
 3. **Nhiễu do chuyển động quay thuần túy (Rotational Component):**
    Khi drone nghiêng để di chuyển, con quay hồi chuyển quay với tốc độ góc ($p, q$). Chuyển động quay này làm camera quét qua mặt đất, sinh ra số đếm pixel giả tạo rất lớn ngay cả khi drone chưa hề tịnh tiến. Cần xác định module MTF-01 ở chế độ MSPv2 đã kích hoạt thuật toán tự bù quay nội bộ chưa, hoặc FC phải tự bù bằng dữ liệu Gyro của ICM-20602.
 4. **Hiệu ứng cánh tay đòn (Lever Arm Effect):**
@@ -159,8 +183,8 @@ Trong chuẩn giao tiếp MSPv2, dữ liệu từ cảm biến quang lưu không
 - **Quy đổi từ số đếm Pixel MSPv2 sang Tốc độ góc quang học thuần tịnh tiến:**
   - Định nghĩa hệ số tỷ lệ chuyển đổi thấu kính `MTF_OPFLOW_SCALE` (tham số chuẩn tương thích INAV $\approx 10.0$ đến $12.0$, xác định chính xác qua hiệu chuẩn).
   - Tốc độ góc quang học thô (rad/s):
-    $$\omega_{x\_raw} = \frac{mtf\_flow\_x}{\Delta t_{flow} \times MTF\_OPFLOW\_SCALE \times 100.0}$$
-    $$\omega_{y\_raw} = \frac{mtf\_flow\_y}{\Delta t_{flow} \times MTF\_OPFLOW\_SCALE \times 100.0}$$
+    $$\omega_{x\_raw} = \frac{mtf\_flow\_x}{\Delta t_{flow} \times MTF\_OPFLOW\_SCALE} \frac{\pi}{180}$$
+    $$\omega_{y\_raw} = \frac{mtf\_flow\_y}{\Delta t_{flow} \times MTF\_OPFLOW\_SCALE} \frac{\pi}{180}$$
 - **Xác định và bù trừ tốc độ góc Gyro:**
   - Áp dụng công thức trừ thành phần quay:
     $$\omega_{x\_trans} = \omega_{x\_raw} - (GYRO\_COMP\_X \times \text{rate\_roll\_rad})$$
@@ -218,6 +242,8 @@ Trong giao thức MSPv2, dữ liệu độ cao từ ToF được truyền trong 
    Ngưỡng này quá lỏng lẻo. Nếu `quality` chỉ đạt mức $5 - 10$ (tín hiệu phản xạ cực yếu, sắp mất dấu), dữ liệu khoảng cách đã bị nhiễu hạt lớn nhưng hệ thống vẫn nhận là hợp lệ.
 
 ### 2. Giải pháp triển khai (Implementation Solution)
+Các thông số và thuật toán trong mục này là **đề xuất lịch sử chưa được xác thực và chưa đưa vào Alt Hold**; không sử dụng làm ngưỡng an toàn hoặc dự đoán hiệu năng.
+
 - **Tầng lọc sức khỏe cảm biến chuyên biệt cho MSPv2 (Gating Filter):**
   Dữ liệu ToF từ gói `0x1F01` chỉ được công nhận hợp lệ (`range_valid == true`) khi:
   1. `mtf_dist_strength` (chính là trường `quality` trong gói `0x1F01`) $\ge 30$ (trên thang 255).
@@ -230,7 +256,7 @@ Trong giao thức MSPv2, dữ liệu độ cao từ ToF được truyền trong 
   Trong đó $d = alt_{baro} - h_{AGL}$ là biến bù sai lệch trôi áp suất và chênh lệch địa hình.
 - **Cơ chế chuyển tiếp không bước nhảy (Bumpless Transition):**
   - Khi ToF hợp lệ (`range_valid == true`): Cập nhật $h_{AGL}$ theo ToF ($R_{tof} = 4cm^2$). Trạng thái $d$ liên tục học độ trôi nhiệt của BMP388.
-  - Khi ToF mất tín hiệu (`range_valid == false` do bay cao $> 3.5m$ hoặc qua bề mặt xấu): Lập tức **đóng băng trạng thái $d$** ($Q_d = 0$). Phép đo BMP388 tiếp tục cập nhật $h_{AGL} = alt_{baro} - d$ hoàn toàn trơn tru, không có bất kỳ bước nhảy biên độ nào.
+  - Khi ToF mất tín hiệu, baro chỉ cung cấp cao độ tương đối, không xác định mặt đất mới. Đóng băng $d$ là giả thuyết cần kiểm chứng, không đảm bảo AGL đúng hoặc chuyển tiếp không nhảy.
 - **Cổng Innovation Gate chống nhảy bậc địa hình:**
   Khi ToF nhảy bậc (bay qua mép bàn $80cm$), nếu gia tốc $a_z \approx 0$ và Baro không đổi $\to$ Innovation gate phát hiện mâu thuẫn động lực học, ngăn chặn việc kéo tụt ga drone, đồng thời tăng nhanh $Q_d$ để biến $d$ hấp thụ độ chênh lệch địa hình trong $150ms$.
 
@@ -243,7 +269,7 @@ Trong giao thức MSPv2, dữ liệu độ cao từ ToF được truyền trong 
     $$\mathbf{H}_b = \begin{bmatrix} 1 & 0 & 0 & 1 \end{bmatrix}, \quad y_b = alt_{baro\_meas}$$
     $$K_b = P \mathbf{H}_b^T (\mathbf{H}_b P \mathbf{H}_b^T + R_b)^{-1}$$
 - **Xử lý đặc biệt khi có luồng gió quẩn sát đất (Propwash Adaptive Noise):**
-  Khi drone đã Arm và $h_{AGL} < 0.8m$, tự động tăng hiệp phương sai nhiễu đo của Barometer: $R_b = (1.0m)^2 = 10000cm^2$ (gấp 10 lần bình thường). Toàn bộ quyền kiểm soát độ cao được trao trọn vẹn cho ToF, triệt tiêu hoàn toàn hiện tượng rung giật ga do propwash.
+  Một hướng nghiên cứu là tăng nhiễu giả định của barometer khi có bằng chứng propwash; không được trao quyền điều khiển cho ToF chỉ dựa vào giả định này. Hiệu quả và ngưỡng chưa được đo hoặc triển khai.
 
 ### 4. Kiểm thử như thế nào (Verification & Testing)
 - **Kịch bản 1: Kiểm thử cổng chất lượng ToF (Quality Gating Test)**

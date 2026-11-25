@@ -48,6 +48,8 @@
 // ============================================================================
 
 #include "types.h"
+#include "tof_diagnostic.h"
+#include "landing_detector.h"
 #include <esp_timer.h>
 
 // ============================================================================
@@ -81,9 +83,16 @@
 
 // ---- Chân MTF-01 (UART1) ---------------------------------------------------
 // Micoair MTF-01: module ToF + Optical Flow.
-// Micoair MTF-01: module ToF + Optical Flow (Giao thức MSPv2, UART 115200 baud, 8N1).
+// Giao thuc MicoLink, UART 115200 baud, 8N1.
+// MicoLink goi 0x51 chua dong thoi ca ToF va Optical Flow trong 1 frame.
 #define PIN_MTF_RX 4  // UART1 RX — nối tới TX của MTF-01
 #define PIN_MTF_TX 13 // UART1 TX — dự phòng (không dùng hiện tại)
+
+// ---- Chân ESC Telemetry (Chân T của GOKU G55M BLHeli_32) -------------------
+// Đọc điện áp pin, dòng điện, dung lượng mAh, nhiệt độ và eRPM qua SoftwareSerial
+// Bật/tắt tính năng bằng cách comment/uncomment ENABLE_ESC_TELEMETRY
+#define ENABLE_ESC_TELEMETRY
+#define PIN_ESC_TELEM_RX 32 // Chân T của ESC nối vào GPIO 32 (Core 0, Priority 1)
 
 // ---- Kênh tay điều khiển (mapping EdgeTX mặc định) -------------------------
 // EdgeTX trên Pocket Crush gán: CH1=Aileron, CH2=Elevator, CH3=Throttle, CH4=Rudder
@@ -176,11 +185,25 @@ const float I_LIM_CLIMB = 700.0f, P_LIM_CLIMB = 200.0f;
 #define MTF_LEVER_Y_M +0.00175f // 1.75 mm (đổi thành dấu - nếu lệch sang trái)
 #define MTF_LEVER_Z_M +0.02173f // 21.73 mm (dưới tâm IMU nên luôn là +)
 
-// 2. Điểm lệch tĩnh (Bias) của camera quang lưu (Optical Flow) khi drone đứng yên:
-//    - Đơn vị: Giá trị số thô (Raw LSB).
-//    - Mục đích: Khử hiện tượng trôi số cảm biến quang lưu khi đặt máy tĩnh trên bàn.
-#define MTF_FLOW_BIAS_X_RAW 0.0f // Độ lệch điểm 0 trục X quang lưu (Raw LSB)
-#define MTF_FLOW_BIAS_Y_RAW 0.0f // Độ lệch điểm 0 trục Y quang lưu (Raw LSB)
+// 2. Cấu hình Optical Flow (Giao thức MicoLink, đơn vị cm/s @ 1m):
+//    - MTF_FLOW_BIAS_X/Y_RAW: Độ lệch điểm 0 khi drone nằm yên (Raw cm/s @ 1m).
+//    - MTF_FLOW_SCALE: Hệ số tinh chỉnh tỉ lệ (mặc định 1.0f, công thức trực tiếp m/s: v_mps = ((raw - bias)/100.0) * h * SCALE).
+//    - MTF_GYRO_X/Y_SIGN: Đổi dấu Gyro tương ứng để khử thành phần quay (residual -> 0 m/s khi chỉ lắc góc).
+#define MTF_FLOW_BIAS_X_RAW 0.000f
+#define MTF_FLOW_BIAS_Y_RAW 0.000f
+#define MTF_FLOW_SCALE      1.0f // MicoLink scale factor (1.0f = 100% nominal)
+#define MTF_GYRO_X_SIGN     1.0f
+#define MTF_GYRO_Y_SIGN     1.0f
+#define POSITION_PITCH_STICK_FORWARD_SIGN -1.0f
+#define POSITION_PITCH_FORWARD_SIGN        1.0f
+#define POSITION_ROLL_RIGHT_SIGN           1.0f
+
+// 3. Nguong bao ve Optical Flow & Phat hien dap dat (ALT_HOLD / FAILSAFE):
+#define FLOW_ALLOW_ON_M       0.30f   // Chi cho phep Position Hold khi ToF >= 30cm
+#define FLOW_ALLOW_OFF_M      0.25f   // Cat Position Hold khi ToF < 25cm (hysteresis)
+#define LAND_TOF_MAX_M        0.15f   // Nguong ToF xac nhan cham san (15cm)
+#define LANDING_SLEW_PER_S    100.0f  // Toc do giam ga khi ha canh (~3s tu 1200 -> 900)
+#define TAKEOFF_THR_US        1600    // Nguong can ga cat canh lai tu trang thai LANDED
 
 // 3. Sai số bù độ cao ToF (Offset) và Khoảng cách chuẩn đo bằng thước (Reference):
 //    - Đơn vị: Milimét (mm).
@@ -190,24 +213,28 @@ const float I_LIM_CLIMB = 700.0f, P_LIM_CLIMB = 200.0f;
 //    - MTF_TOF_OFFSET_MM: Sai số bù độ cao (Khoảng cách chuẩn xác = Khoảng cách ToF đo được + Offset).
 #define MTF_REFERENCE_MM 0     // Khoảng cách thực tế đo bằng thước (mm) dùng khi CALIBRATE_MTF (0 = tắt đo ToF)
 #define MTF_TOF_OFFSET_MM 0.0f // Sai số bù khoảng cách ToF (mm): Khoảng cách đúng = Đo được + Offset
-// Lưu ý: Các thông số trên hiện để phục vụ hiệu chuẩn/ghi nhận telemetry, chưa đưa vào vòng điều khiển kín.
+                               // Lưu ý: Các thông số trên hiện để phục vụ hiệu chuẩn/ghi nhận telemetry, chưa đưa vào vòng điều khiển kín.
 
 // ---- Debug ------------------------------------------------------------------
 // Mỗi lần chỉ bật MỘT dòng.
 // #define DEBUG_ATTITUDE      // góc hiện tại so với góc mong muốn
 // #define DEBUG_RATE          // tốc độ góc mong muốn so với thực tế
 // #define DEBUG_ALTITUDE      // độ cao và tốc độ lên xuống sau KF
- #define DEBUG_MTF           // khoảng cách và optical flow MTF-01
+// #define DEBUG_MTF           // Chi tiet ToF + Optical Flow MTF-01 (MicoLink) dang text
+// #define DEBUG_MTF_PLOTTER   // Dang do thi Serial Plotter de kiem tra bu Gyro (FlowX, GyroX, ResX,...)
+// #define DEBUG_POSITION_SHADOW
 // #define DEBUG_RC            // giá trị các kênh tay điều khiển
 // #define DEBUG_ACC_OFFSET    // để kiểm tra kết quả bù lệch (drone phẳng: X~0, Y~0, Z~1)
 // #define DEBUG_LOOP_TIME     // chu kì vòng điều khiển, phải luôn ~2000 us
+// #define DEBUG_ESC_TELEM     // In Volt, Amp, mAh, Temp, RPM từ chân T của ESC + chu kỳ loop_us
 // #define CALIBRATE_ACCEL     // BẬT ĐỂ CHẠY HIỆU CHỈNH ACC THỦ CÔNG (dừng bay, in 3 dòng offset)
 // #define CALIBRATE_MTF       // Do bias tren ban; khong khoi tao ESC hoac task bay
 #if defined(CALIBRATE_MTF) && defined(CALIBRATE_ACCEL)
 #error "Chi bat mot che do hieu chuan"
 #endif
 #if !defined(DEBUG_ATTITUDE) && !defined(DEBUG_RATE) && !defined(DEBUG_ALTITUDE) && !defined(DEBUG_MTF) && \
-    !defined(DEBUG_RC) && !defined(DEBUG_ACC_OFFSET) && !defined(DEBUG_LOOP_TIME) && !defined(CALIBRATE_ACCEL)
+    !defined(DEBUG_MTF_PLOTTER) && !defined(DEBUG_RC) && !defined(DEBUG_ACC_OFFSET) && !defined(DEBUG_LOOP_TIME) && \
+    !defined(DEBUG_ESC_TELEM) && !defined(DEBUG_POSITION_SHADOW) && !defined(CALIBRATE_ACCEL)
 #define DEBUG_ACC_OFFSET
 #endif
 // ============================================================================
@@ -230,6 +257,7 @@ SemaphoreHandle_t mtx_tlm;
 // rc_task ghi, control_task đọc
 int shared_rc_ch[17];
 bool shared_rc_ok = false;
+uint32_t shared_rc_update_ms = 0;
 
 // baro_task ghi, control_task đọc
 BaroSample shared_baro_sample = {};
@@ -262,6 +290,9 @@ float tlm_acc_earth_z_g, tlm_acc_bias_cms2, tlm_acc_corrected_cms2;
 uint32_t tlm_baro_age_us = UINT32_MAX;
 bool tlm_baro_healthy, tlm_baro_correction_used;
 MtfData tlm_mtf = {};
+FlowCompensation tlm_flow_comp = {};
+TofDiagnosticResult tlm_tof_diagnostic = {};
+PositionShadowTelemetry tlm_position_shadow = {};
 bool tlm_mtf_valid = false;
 uint32_t tlm_mtf_sample_ms = 0;
 
@@ -306,6 +337,10 @@ void setup()
 
   alt_kf_init();
 
+#ifdef ENABLE_ESC_TELEMETRY
+  esc_telemetry_init();
+#endif
+
   Serial.println("DroneFC CRSF+DShot (Manual Acc Calib) - angle + alt hold");
   Serial.println("Linh kien: ESP32 WROOM32 + ICM20602 + BMP388");
   Serial.println("           RP3 ELRS (CRSF) + GOKU G55M (DShot600)");
@@ -348,6 +383,7 @@ void rc_task(void *parameter)
     if (xSemaphoreTake(mtx_rc, 0) == pdTRUE)
     {
       shared_rc_ok = ok;
+      shared_rc_update_ms = millis();
       for (int i = 1; i <= 16; i++)
         shared_rc_ch[i] = rc_get_channel(i);
       xSemaphoreGive(mtx_rc);
@@ -385,12 +421,14 @@ void mtf_publish_sample()
     shared_mtf.flow_dt_sec = mtf_get_flow_dt_sec();
     shared_mtf.flow_dt_warning = mtf_get_flow_dt_warning();
 
-    if (mtf_has_new_range()) {
+    if (mtf_has_new_range())
+    {
       shared_mtf.is_new_range = true;
       shared_mtf_range_new = true;
       mtf_clear_new_range();
     }
-    if (mtf_has_new_flow()) {
+    if (mtf_has_new_flow())
+    {
       shared_mtf.is_new_flow = true;
       shared_mtf_flow_new = true;
       mtf_clear_new_flow();
@@ -443,12 +481,10 @@ void baro_task(void *parameter)
 void debug_print()
 {
 #if defined(DEBUG_ATTITUDE) || defined(DEBUG_RATE) || defined(DEBUG_ALTITUDE) || \
-    defined(DEBUG_MTF) || defined(DEBUG_RC) || defined(DEBUG_ACC_OFFSET) || defined(DEBUG_LOOP_TIME)
+    defined(DEBUG_MTF) || defined(DEBUG_MTF_PLOTTER) || defined(DEBUG_RC) || \
+    defined(DEBUG_ACC_OFFSET) || defined(DEBUG_LOOP_TIME) || defined(DEBUG_ESC_TELEM) || defined(DEBUG_POSITION_SHADOW)
 
-  static uint32_t tick = 0;
-  if (++tick % 20)
-    return; // In ở tần số ~5Hz để quan sát ổn định trên Serial Monitor
-
+  // In truc tiep theo tan so nguyen ban 100Hz cua task (khong dung tick % de giam Hz)
   if (xSemaphoreTake(mtx_tlm, 0) != pdTRUE)
     return;
 
@@ -476,16 +512,36 @@ void debug_print()
 #endif
 
 #ifdef DEBUG_MTF
-  uint32_t age_rng_ms = (tlm_mtf.last_range_time_us > 0) ? 
-                        (uint32_t)((esp_timer_get_time() - tlm_mtf.last_range_time_us) / 1000ULL) : 9999;
-  uint32_t age_flow_ms = (tlm_mtf.last_flow_time_us > 0) ? 
-                         (uint32_t)((esp_timer_get_time() - tlm_mtf.last_flow_time_us) / 1000ULL) : 9999;
-  Serial.printf("[MTF] ToF:%5.1fcm (q:%3u, age:%lums) | Flow: X=%+6ld Y=%+6ld (q:%3u, dt:%4.1fms, w:%d, age:%lums) | Cnt R:%lu F:%lu Err:%lu\r\n",
-                tlm_mtf.distance_cm, tlm_mtf.range_quality, (unsigned long)age_rng_ms,
-                (long)tlm_mtf.flow_x_raw, (long)tlm_mtf.flow_y_raw, tlm_mtf.flow_quality,
-                tlm_mtf.flow_dt_sec * 1000.0f, tlm_mtf.flow_dt_warning, (unsigned long)age_flow_ms,
-                (unsigned long)tlm_mtf.range_frame_count, (unsigned long)tlm_mtf.flow_frame_count,
-                (unsigned long)tlm_mtf.error_count);
+  // Debug thu gon, hien thi ro rang raw, flw, gyr, res cho ca 2 truc X va Y (m/s, 100Hz):
+  Serial.printf("[X] raw:%+4d flw:%+6.3f gyr:%+6.3f res:%+6.3f | [Y] raw:%+4d flw:%+6.3f gyr:%+6.3f res:%+6.3f | h:%.2fm (%3dmm, str:%3u) | flw_q:%u\r\n",
+                (int)tlm_flow_comp.raw_x, tlm_flow_comp.flow_x_mps, tlm_flow_comp.gyro_x_mps, tlm_flow_comp.residual_x_mps,
+                (int)tlm_flow_comp.raw_y, tlm_flow_comp.flow_y_mps, tlm_flow_comp.gyro_y_mps, tlm_flow_comp.residual_y_mps,
+                tlm_flow_comp.height_m, (int)(tlm_flow_comp.height_m * 1000.0f + 0.5f),
+                tlm_flow_comp.tof_strength,
+                tlm_flow_comp.quality);
+#endif
+
+#ifdef DEBUG_MTF_PLOTTER
+  // Dinh dang Serial Plotter (100Hz, don vi m/s) gom nhom truc X va Y
+  Serial.printf("FlwX:%+8.3f GyrX:%+8.3f ResX:%+8.3f | FlwY:%+8.3f GyrY:%+8.3f ResY:%+8.3f | VelX:%+8.3f VelY:%+8.3f H:%5.2f\r\n",
+                tlm_flow_comp.flow_x_mps, tlm_flow_comp.gyro_x_mps, tlm_flow_comp.residual_x_mps,
+                tlm_flow_comp.flow_y_mps, tlm_flow_comp.gyro_y_mps, tlm_flow_comp.residual_y_mps,
+                tlm_flow_comp.velocity_x_mps, tlm_flow_comp.velocity_y_mps,
+                tlm_flow_comp.height_m);
+#endif
+
+#ifdef DEBUG_POSITION_SHADOW
+  static uint32_t position_print_div = 0;
+  if (++position_print_div % 10 == 0) {
+    Serial.printf("[POS] requested:%u active:%u control:%u motion:%u phase:%u flow_ok:%u reasons:0x%lx pos:%.2f,%.2f target:%.2f,%.2f yaw:%.2f roll:%.2f pitch:%.2f\r\n",
+                  (unsigned)tlm_position_shadow.requested, (unsigned)tlm_position_shadow.active,
+                  (unsigned)tlm_position_shadow.control_state, (unsigned)tlm_position_shadow.state,
+                  (unsigned)tlm_position_shadow.flight_phase, (unsigned)tlm_position_shadow.flow_height_allowed,
+                  (unsigned long)tlm_position_shadow.reasons,
+                  tlm_position_shadow.x_m, tlm_position_shadow.y_m,
+                  tlm_position_shadow.target_x_m, tlm_position_shadow.target_y_m,
+                  tlm_position_shadow.yaw_rad, tlm_position_shadow.roll_deg, tlm_position_shadow.pitch_deg);
+  }
 #endif
 
 #ifdef DEBUG_RC
@@ -510,7 +566,27 @@ void debug_print()
 #endif
 
 #ifdef DEBUG_LOOP_TIME
-  Serial.printf("loop_us:%u\n", tlm_loop_us);
+  Serial.printf("loop_us:%u\r\n", tlm_loop_us);
+#endif
+
+#ifdef DEBUG_ESC_TELEM
+  static uint32_t esc_print_div = 0;
+  if (++esc_print_div % 10 == 0) { // Tần số 10Hz khi có dữ liệu
+    EscTelemetryData telem;
+    if (esc_telemetry_get(&telem)) {
+      Serial.printf("[ESC] Volt: %5.2fV | Curr: %5.2fA | mAh: %4u | Temp: %2dC | RPM: %5u | loop_us: %u\r\n",
+                    telem.voltage_v, telem.current_a, telem.consumption_mah, telem.temperature_c, telem.rpm, tlm_loop_us);
+    } else if (esc_print_div % 200 == 0) { // 2 giây in 1 dòng chậm để chẩn đoán, không làm kín serial
+      uint8_t raw[10];
+      esc_telem_get_raw(raw);
+      Serial.printf("[ESC] Cho du lieu hop le (Muc pin: %d | Frame: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X | Rx: %lu | OK: %lu | Err: %lu)\r\n",
+                    digitalRead(PIN_ESC_TELEM_RX),
+                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9],
+                    (unsigned long)esc_telem_get_rx_bytes(),
+                    (unsigned long)esc_telem_get_ok_frames(),
+                    (unsigned long)esc_telem_get_crc_errs());
+    }
+  }
 #endif
 
   xSemaphoreGive(mtx_tlm);

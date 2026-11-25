@@ -110,9 +110,9 @@ static void dshot_build_rmt_items(rmt_item32_t *items, uint16_t frame)
 }
 
 // ---- Gửi DShot frame cho 1 ESC qua RMT -------------------------------------
-static void dshot_send_one(int motor_idx, uint16_t throttle)
+static void dshot_send_one(int motor_idx, uint16_t throttle, bool telem_request = false)
 {
-  uint16_t frame = dshot_encode(throttle, false); // không yêu cầu telemetry
+  uint16_t frame = dshot_encode(throttle, telem_request);
   dshot_build_rmt_items(dshot_items[motor_idx], frame);
   rmt_write_items(dshot_rmt_ch[motor_idx], dshot_items[motor_idx],
                   DSHOT_FRAME_BITS + 1, false); // false = không chờ xong
@@ -191,8 +191,22 @@ void esc_init()
 
 void esc_write(int m1, int m2, int m3, int m4)
 {
-  dshot_send_one(0, internal_to_dshot(m1));
-  dshot_send_one(1, internal_to_dshot(m2));
-  dshot_send_one(2, internal_to_dshot(m3));
-  dshot_send_one(3, internal_to_dshot(m4));
+#ifdef ENABLE_ESC_TELEMETRY
+  static uint8_t telem_div = 0;
+  bool req = false;
+  // 500Hz: cứ mỗi 20 chu kỳ (~25Hz = 40ms) thì bật cờ request telemetry cho Motor 1 (Master)
+  if (++telem_div >= 20) {
+    telem_div = 0;
+    req = true;
+  }
+  dshot_send_one(0, internal_to_dshot(m1), req); // Motor 1 là kênh Master mang cảm biến VBat & Current
+  dshot_send_one(1, internal_to_dshot(m2), false);
+  dshot_send_one(2, internal_to_dshot(m3), false);
+  dshot_send_one(3, internal_to_dshot(m4), false);
+#else
+  dshot_send_one(0, internal_to_dshot(m1), false);
+  dshot_send_one(1, internal_to_dshot(m2), false);
+  dshot_send_one(2, internal_to_dshot(m3), false);
+  dshot_send_one(3, internal_to_dshot(m4), false);
+#endif
 }

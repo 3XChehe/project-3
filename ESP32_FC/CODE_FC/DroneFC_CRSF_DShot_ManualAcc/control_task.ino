@@ -12,6 +12,11 @@
 //     -> lệnh tay điều khiển -> arm/mode -> PID -> mixer -> xuất ESC
 // ============================================================================
 
+#include "flow_gyro_history.h"
+#include "landing_detector.h"
+#include "position_hold_shadow.h"
+#include "position_hold_state.h"
+
 // ---- Trạng thái đo được -----------------------------------------------------
 float acc_x_g,  acc_y_g,  acc_z_g;          // gia tốc thân máy, đơn vị g
 float rate_roll_dps, rate_pitch_dps, rate_yaw_dps;   // tốc độ góc, độ/giây
@@ -54,10 +59,237 @@ uint32_t baro_age_us = UINT32_MAX;
 MtfData mtf_local = {};
 uint32_t mtf_local_sample_ms = 0;
 bool mtf_healthy = false;
+FlowGyroHistory flow_gyro_history;
+FlowCompensation flow_comp = {};
+uint32_t flow_shadow_reasons = 0;
+float flow_shadow_yaw_rate_dps = 0.0f;
+MtfData flow_pending = {};
+bool flow_has_pending = false;
+TofDiagnostic tof_diagnostic;
+TofAttitudeHistory tof_attitude_history;
+PositionShadowTelemetry position_shadow_telemetry = {};
+position_hold_state::AttitudeTransition position_transition;
+MtfData tof_pending = {};
+bool tof_has_pending = false;
+
+static landing_control::LandingConfig make_landing_config() {
+  landing_control::LandingConfig cfg;
+  cfg.flow_allow_on_m = FLOW_ALLOW_ON_M;
+  cfg.flow_allow_off_m = FLOW_ALLOW_OFF_M;
+  cfg.land_tof_max_m = LAND_TOF_MAX_M;
+  cfg.landing_slew_per_s = LANDING_SLEW_PER_S;
+  cfg.esc_min_armed = ESC_MIN_ARMED;
+  cfg.esc_max = ESC_MAX;
+  cfg.takeoff_thr_us = TAKEOFF_THR_US;
+  return cfg;
+}
+landing_control::LandingDetector landing_detector(make_landing_config());
+landing_control::LandingOutput landing_out = {};
+bool auto_disarmed_landed = false;
 
 unsigned long failsafe_start_ms;
 uint32_t loop_period_us;
 
+void tof_diagnostic_update(uint64_t now_us) {
+  if (tof_has_pending && tof_pending.last_range_time_us <= now_us) {
+    tof_diagnostic.update(tof_pending.last_range_time_us, tof_pending.range_frame_count,
+                          tof_pending.error_count, tof_pending.distance_m,
+                          tof_pending.range_quality, tof_pending.tof_status, now_us);
+    float roll, pitch;
+    bool attitude = tof_attitude_history.at(tof_pending.last_range_time_us, roll, pitch);
+    tof_diagnostic.project(attitude ? roll : 0.0f, attitude ? pitch : 0.0f, attitude);
+    tof_has_pending = false;
+  }
+  if (mtf_local.is_new_range) {
+    if (tof_has_pending) tof_diagnostic.gap();
+    tof_pending = mtf_local;
+    tof_has_pending = true;
+  }
+  tof_diagnostic.expire(now_us);
+}
+
+void flow_comp_process(const MtfData &frame) {
+  static MtfData previous = {};
+  static bool have_previous = false;
+  FlowCompensation result = {};
+  result.time_us = frame.last_flow_time_us;
+  result.frame_count = frame.flow_frame_count;
+  result.raw_x = frame.flow_x_raw;
+  result.raw_y = frame.flow_y_raw;
+  result.quality = frame.flow_quality;
+  result.tof_strength = frame.strength;
+  result.status = FLOW_COMP_OK;
+
+  // 1. Tinh khoang thoi gian dt giua 2 frame flow
+  if (have_previous && frame.last_flow_time_us > previous.last_flow_time_us) {
+    uint64_t dt_us = frame.last_flow_time_us - previous.last_flow_time_us;
+    result.dt_s = dt_us * 1e-6f;
+  } else {
+    result.dt_s = (frame.flow_dt_sec > 0.0f) ? frame.flow_dt_sec : 0.01f;
+  }
+
+  // 2. Xac dinh chieu cao ToF h (met)
+  const TofDiagnosticResult &range = tof_diagnostic.result();
+  bool height_valid = (range.status == TOF_STABLE_EXPERIMENTAL && range.projection_available &&
+                       range.time_us && range.time_us <= frame.last_flow_time_us &&
+                       frame.last_flow_time_us - range.time_us <= TofDiagnostic::MAX_AGE_US &&
+                       range.projected_m >= 0.01f);
+  // Uu tien: Chieu cao chieu goc ToF -> Khoang cach ToF tho -> 1.0m (chuan hoa de test ban tinh khi mat ToF)
+  float h = 1.0f;
+  if (height_valid) {
+    h = range.projected_m;
+  } else if (range.raw_m >= 0.01f && range.raw_m <= 8.0f) {
+    h = range.raw_m;
+  } else if (frame.distance_m >= 0.01f && frame.distance_m <= 8.0f) {
+    h = frame.distance_m;
+  }
+  result.height_m = h;
+
+  // 3. Van toc quang luu MicoLink (cm/s @ 1m -> chia 100 de ra m/s @ 1m, roi nhan voi chieu cao h)
+  const float raw_x_1m = ((float)frame.flow_x_raw - MTF_FLOW_BIAS_X_RAW) / 100.0f;
+  const float raw_y_1m = ((float)frame.flow_y_raw - MTF_FLOW_BIAS_Y_RAW) / 100.0f;
+  const position_hold_shadow::FlowBody body_flow = position_hold_shadow::sensor_to_body(raw_x_1m, raw_y_1m);
+  result.flow_x_mps = body_flow.forward * h * MTF_FLOW_SCALE;
+  result.flow_y_mps = body_flow.right * h * MTF_FLOW_SCALE;
+
+  // 4. Lay toc do goc Gyro dong bo (deg/s)
+  float gyro_roll_dps = 0.0f, gyro_pitch_dps = 0.0f, gyro_yaw_dps = 0.0f;
+  bool gyro_ok = false;
+  if (have_previous && previous.last_flow_time_us < frame.last_flow_time_us) {
+    gyro_ok = flow_gyro_history.average(previous.last_flow_time_us, frame.last_flow_time_us,
+                                        gyro_roll_dps, gyro_pitch_dps, gyro_yaw_dps);
+  }
+  if (!gyro_ok) {
+    // Fallback: lay truc tiep gia tri Gyro tuc thoi cua IMU
+    gyro_roll_dps  = rate_roll_dps;
+    gyro_pitch_dps = rate_pitch_dps;
+    gyro_yaw_dps   = rate_yaw_dps;
+  }
+
+  // 5. Van toc ao do IMU xoay goc sinh ra tai chieu cao h (m/s)
+  // Pitch rate (q) quanh truc Y gay ra van toc ao theo truc X: -q * h
+  // Roll rate (p) quanh truc X gay ra van toc ao theo truc Y: +p * h
+  float p = (gyro_roll_dps  * DEG_TO_RAD) * MTF_GYRO_X_SIGN;
+  float q = (gyro_pitch_dps * DEG_TO_RAD) * MTF_GYRO_Y_SIGN;
+  float r = (gyro_yaw_dps   * DEG_TO_RAD);
+  result.gyro_x_mps = -q * h;
+  result.gyro_y_mps =  p * h;
+
+  // 6. Van toc tinh tien thuan sau khi tru thanh phan quay Gyro (m/s)
+  result.residual_x_mps = result.flow_x_mps - result.gyro_x_mps;
+  result.residual_y_mps = result.flow_y_mps - result.gyro_y_mps;
+
+  // 7. Bu tru canh tay don (Lever Arm) tu mat MTF-01 ve trong tam drone (CG):
+  float v_lever_x = (q * MTF_LEVER_Z_M) - (r * MTF_LEVER_Y_M);
+  float v_lever_y = (r * MTF_LEVER_X_M) - (p * MTF_LEVER_Z_M);
+  result.velocity_x_mps = result.residual_x_mps - v_lever_x;
+  result.velocity_y_mps = result.residual_y_mps - v_lever_y;
+  result.velocity_experimental = height_valid;
+
+  // 8. Danh gia trang thai
+  if (frame.flow_quality < 10) {
+    result.status = FLOW_COMP_QUALITY;
+  } else if (!gyro_ok) {
+    result.status = FLOW_COMP_GYRO;
+  } else {
+    result.status = FLOW_COMP_OK;
+  }
+
+  uint32_t reasons = 0;
+  if (!frame.flow_status || frame.flow_quality < 20) reasons |= 1U;
+  if (!height_valid || !frame.tof_status) reasons |= 2U;
+  if (!gyro_ok) reasons |= 4U;
+  if (!have_previous || frame.flow_frame_count - previous.flow_frame_count != 1 ||
+      frame.error_count != previous.error_count) reasons |= 8U;
+  if (frame.flow_dt_warning || !isfinite(result.dt_s) || result.dt_s < 0.005f ||
+      result.dt_s > 0.1f || (have_previous && frame.last_flow_time_us <= previous.last_flow_time_us)) reasons |= 16U;
+  if (!isfinite(result.velocity_x_mps) || !isfinite(result.velocity_y_mps) ||
+      !isfinite(gyro_yaw_dps)) reasons |= 32U;
+  flow_shadow_reasons = reasons;
+  flow_shadow_yaw_rate_dps = gyro_yaw_dps;
+  previous = frame;
+  have_previous = true;
+  flow_comp = result;
+}
+
+void flow_comp_update(uint64_t gyro_time_us) {
+  if (flow_has_pending && flow_pending.last_flow_time_us <= gyro_time_us) {
+    flow_comp_process(flow_pending);
+    flow_has_pending = false;
+  }
+  if (mtf_local.is_new_flow) {
+    flow_pending = mtf_local;
+    if (flow_pending.last_flow_time_us <= gyro_time_us) {
+      flow_comp_process(flow_pending);
+      flow_has_pending = false;
+    } else {
+      flow_has_pending = true;
+    }
+  }
+  if (flow_comp.time_us && gyro_time_us > flow_comp.time_us &&
+      gyro_time_us - flow_comp.time_us > 200000) {
+    flow_comp.status = FLOW_COMP_STALE;
+    flow_comp.velocity_experimental = false;
+  }
+}
+
+static bool rc_position_stick_moving() {
+  return (abs(rc_ch[CH_ROLL] - 1500) > 25) || (abs(rc_ch[CH_PITCH] - 1500) > 25);
+}
+
+void position_shadow_update(uint64_t now_us) {
+  static position_hold_shadow::Controller controller;
+  static position_hold_state::StateMachine machine;
+  static uint64_t last_processed_us = 0;
+  const int requested_mode = rc_ch[CH_MODE] == 0 ? MODE_FOR_SW_0 :
+                             rc_ch[CH_MODE] == 1 ? MODE_FOR_SW_1 : MODE_FOR_SW_2;
+  const bool requested = armed && requested_mode == MODE_ALT_HOLD;
+  uint32_t reasons = flow_shadow_reasons;
+  const TofDiagnosticResult &range = tof_diagnostic.result();
+  if (!flow_comp.time_us || now_us < flow_comp.time_us ||
+      now_us - flow_comp.time_us > 200000) reasons |= 64U;
+  if (range.status != TOF_STABLE_EXPERIMENTAL || !range.projection_available ||
+      !range.time_us || now_us < range.time_us || now_us - range.time_us > 200000) reasons |= 2U;
+  if (!requested || !rc_ok) reasons |= 128U;
+  if (requested && flight_mode != MODE_ALT_HOLD) reasons |= 512U;
+  if (!landing_out.flow_height_allowed ||
+      landing_out.phase != landing_control::FlightPhase::flying) reasons |= 1024U;
+  if (!isfinite(roll_deg) || !isfinite(pitch_deg) || !isfinite(rate_yaw_dps)) reasons |= 32U;
+  const bool fresh = flow_comp.time_us && flow_comp.time_us != last_processed_us;
+  const bool stick_moving = rc_position_stick_moving();
+  position_hold_state::State state = machine.update(requested, reasons == 0, fresh, now_us);
+  if (state == position_hold_state::State::active && !stick_moving && fresh && reasons == 0) {
+    position_hold_shadow::Input input = {
+      true, flow_comp.velocity_x_mps, flow_comp.velocity_y_mps,
+      flow_shadow_yaw_rate_dps * DEG_TO_RAD, flow_comp.dt_s,
+      constrain(POSITION_PITCH_STICK_FORWARD_SIGN * (rc_ch[CH_PITCH] - 1500) / 500.0f, -1.0f, 1.0f),
+      constrain((rc_ch[CH_ROLL] - 1500) / 500.0f, -1.0f, 1.0f)
+    };
+    if (controller.update(input).state == position_hold_shadow::State::invalid) {
+      reasons |= 256U;
+      state = machine.update(requested, false, false, now_us);
+    }
+  }
+  if (state != position_hold_state::State::active || stick_moving) {
+    controller.reset();
+  }
+  if (fresh) last_processed_us = flow_comp.time_us;
+  const position_hold_shadow::Output out = controller.output();
+  position_shadow_telemetry.requested = requested;
+  position_shadow_telemetry.active = state == position_hold_state::State::active;
+  position_shadow_telemetry.control_state = static_cast<uint8_t>(state);
+  position_shadow_telemetry.flight_phase = static_cast<uint8_t>(landing_out.phase);
+  position_shadow_telemetry.flow_height_allowed = landing_out.flow_height_allowed;
+  position_shadow_telemetry.reasons = reasons;
+  position_shadow_telemetry.state = static_cast<uint8_t>(out.state);
+  position_shadow_telemetry.x_m = out.x_m;
+  position_shadow_telemetry.y_m = out.y_m;
+  position_shadow_telemetry.target_x_m = out.target_x_m;
+  position_shadow_telemetry.target_y_m = out.target_y_m;
+  position_shadow_telemetry.yaw_rad = out.yaw_rad;
+  position_shadow_telemetry.roll_deg = POSITION_ROLL_RIGHT_SIGN * out.roll_rad / DEG_TO_RAD;
+  position_shadow_telemetry.pitch_deg = POSITION_PITCH_FORWARD_SIGN * out.pitch_rad / DEG_TO_RAD;
+}
 
 void control_task(void *parameter) {
   TickType_t wake = xTaskGetTickCount();
@@ -78,6 +310,9 @@ void control_task(void *parameter) {
     rate_yaw_dps   = imu_get_rate_yaw_dps();
     roll_deg       = imu_get_roll_deg();
     pitch_deg      = imu_get_pitch_deg();
+    uint64_t gyro_time_us = esp_timer_get_time();
+    flow_gyro_history.add(gyro_time_us, rate_roll_dps, rate_pitch_dps, rate_yaw_dps);
+    tof_attitude_history.add(gyro_time_us, roll_deg, pitch_deg);
 
     // Gia tốc theo phương thẳng đứng của mặt đất, trừ đi 1g.
     float sr = sinf(roll_deg  * DEG_TO_RAD), cr = cosf(roll_deg  * DEG_TO_RAD);
@@ -88,6 +323,8 @@ void control_task(void *parameter) {
     // KF độ cao
     baro_fetch_shared();
     mtf_fetch_shared();
+    tof_diagnostic_update(gyro_time_us);
+    flow_comp_update(gyro_time_us);
     baro_correction_used = alt_kf_update(baro_alt_m, acc_earth_z_g,
                                          baro_is_new && baro_healthy);
 
@@ -101,8 +338,10 @@ void control_task(void *parameter) {
     if (rc_ok) {
       if (rc_ch[CH_ARM] != 2) {
         armed = false;
+        auto_disarmed_landed = false;
       } else if (arm_sw_prev != 2 && rc_ch[CH_THROTTLE] < 1150) {
         armed = true;
+        auto_disarmed_landed = false;
       }
       arm_sw_prev = rc_ch[CH_ARM];
 
@@ -118,8 +357,14 @@ void control_task(void *parameter) {
     } else if (armed && sensor_present.baro) {
       if (rc_ok_prev) failsafe_start_ms = millis();
       flight_mode = MODE_FAILSAFE;
+      auto_disarmed_landed = false;
     } else {
       armed = false;
+      auto_disarmed_landed = false;
+    }
+
+    if (flight_mode != MODE_ALT_HOLD) {
+      auto_disarmed_landed = false;
     }
 
     if (armed) { esc_lim_lo = ESC_MIN_ARMED; esc_lim_hi = ESC_MAX; }
@@ -134,10 +379,62 @@ void control_task(void *parameter) {
       }
     }
 
-    if (armed && was_armed && previous_mode == MODE_ANGLE &&
-        (flight_mode == MODE_ALT_HOLD || flight_mode == MODE_FAILSAFE)) {
+    const TofDiagnosticResult &tof_res = tof_diagnostic.result();
+    const uint64_t landing_now_us = esp_timer_get_time();
+    const bool tof_for_landing = (tof_res.status == TOF_STABLE_EXPERIMENTAL || tof_res.status == TOF_CANDIDATE) &&
+                                 tof_res.time_us != 0 && landing_now_us >= tof_res.time_us &&
+                                 (landing_now_us - tof_res.time_us) <= TofDiagnostic::MAX_AGE_US &&
+                                 isfinite(tof_res.median_m) && tof_res.median_m >= 0.01f;
+    const float tof_m_for_landing = tof_res.projection_available ? tof_res.projected_m : tof_res.median_m;
+    landing_control::LandingInput landing_in = {};
+    landing_in.armed = armed;
+    landing_in.can_auto_rearm = auto_disarmed_landed && rc_ok &&
+                                (rc_ch[CH_ARM] == 2) && (flight_mode == MODE_ALT_HOLD);
+    landing_in.rc_ok = rc_ok;
+    landing_in.alt_hold_active = (flight_mode == MODE_ALT_HOLD || flight_mode == MODE_FAILSAFE);
+    landing_in.failsafe = (flight_mode == MODE_FAILSAFE);
+    landing_in.tof_valid = tof_for_landing;
+    landing_in.tof_m = tof_m_for_landing;
+    landing_in.vz_cms = alt_kf_get_climb_cms();
+    landing_in.acc_earth_z_g = acc_earth_z_g;
+    landing_in.roll_deg = roll_deg;
+    landing_in.pitch_deg = pitch_deg;
+    landing_in.rate_roll_dps = rate_roll_dps;
+    landing_in.rate_pitch_dps = rate_pitch_dps;
+    landing_in.throttle_us = rc_ch[CH_THROTTLE];
+    landing_in.current_throttle = u_throttle;
+    landing_in.now_us = landing_now_us;
+    landing_out = landing_detector.update(landing_in);
+
+    if (landing_out.entered_landed) {
+      pid_reset_all();
+      auto_disarmed_landed = (flight_mode == MODE_ALT_HOLD && rc_ok && rc_ch[CH_ARM] == 2);
+      armed = false;
+      esc_lim_lo = ESC_IDLE;
+      esc_lim_hi = ESC_IDLE;
+    }
+
+    if (landing_out.entered_flying && auto_disarmed_landed &&
+        rc_ok && rc_ch[CH_ARM] == 2 && flight_mode == MODE_ALT_HOLD) {
+      armed = true;
+      auto_disarmed_landed = false;
+      esc_lim_lo = ESC_MIN_ARMED;
+      esc_lim_hi = ESC_MAX;
+    }
+
+    position_shadow_update(landing_now_us);
+    if (!armed || !rc_ok || flight_mode != MODE_ALT_HOLD ||
+        landing_out.phase != landing_control::FlightPhase::flying) {
+      position_transition.reset();
+    }
+
+    const bool switched_to_alt = armed && was_armed && previous_mode == MODE_ANGLE &&
+                                 (flight_mode == MODE_ALT_HOLD || flight_mode == MODE_FAILSAFE);
+    if (switched_to_alt || (armed && landing_out.entered_flying &&
+                            (flight_mode == MODE_ALT_HOLD || flight_mode == MODE_FAILSAFE))) {
       float setpoint = flight_mode == MODE_FAILSAFE ? FAILSAFE_DESCENT_CMS : climb_sp_cms;
-      pid_climb_seed(u_throttle, alt_kf_get_climb_cms(), setpoint);
+      int seed_thr = landing_out.entered_flying ? max(u_throttle, ESC_MIN_ARMED) : u_throttle;
+      pid_climb_seed(seed_thr, alt_kf_get_climb_cms(), setpoint);
     }
 
     // ---------- 4. Bộ điều khiển ----------
@@ -164,7 +461,7 @@ void control_task(void *parameter) {
     //   M3(RL,CCW) ●───────● M1(RR,CW)
     //
     // Roll+  = nghiêng phải → tăng motor trái (M3,M4), giảm motor phải (M1,M2)
-    // Pitch+ = chúi mũi    → tăng motor trước (M2,M4), giảm motor sau (M1,M3)
+    // Pitch+ → tăng motor sau (M1,M3), giảm motor trước (M2,M4)
     // Yaw+   = xoay phải   → tăng CW (M1,M4), giảm CCW (M2,M3)
     esc_1 = u_throttle + u_yaw - u_roll + u_pitch;   // M1 rear-right  CW
     esc_2 = u_throttle - u_yaw - u_roll - u_pitch;   // M2 front-right CCW
@@ -193,14 +490,57 @@ void mode_angle() {
 }
 
 void mode_alt_hold() {
+  if (landing_out.phase == landing_control::FlightPhase::landed) {
+    pid_reset_all();
+    u_throttle = ESC_MIN_ARMED;
+    u_roll = 0.0f;
+    u_pitch = 0.0f;
+    u_yaw = 0.0f;
+    return;
+  }
+  if (landing_out.phase == landing_control::FlightPhase::landing) {
+    position_transition.reset();
+    u_throttle = static_cast<int>(landing_out.landing_throttle + 0.5f);
+    if (u_throttle <= ESC_MIN_ARMED + 20) pid_bleed_integrators();
+    u_roll  = pid_rate_roll (rate_roll_dps,  pid_tilt_roll (roll_deg,  roll_sp_deg));
+    u_pitch = pid_rate_pitch(rate_pitch_dps, pid_tilt_pitch(pitch_deg, pitch_sp_deg));
+    u_yaw   = pid_rate_yaw  (rate_yaw_dps,   yaw_rate_sp_dps);
+    return;
+  }
+  const position_hold_state::AttitudeCommand manual = {roll_sp_deg, pitch_sp_deg};
+  const position_hold_state::AttitudeCommand position = {
+    position_shadow_telemetry.roll_deg, position_shadow_telemetry.pitch_deg
+  };
+  const bool stick_moving = rc_position_stick_moving();
+  position_hold_state::AttitudeCommand command = manual;
+  if (stick_moving) {
+    position_transition.reset();
+  } else {
+    const bool hold_engaged = armed && rc_ok && position_shadow_telemetry.active;
+    command = position_transition.update(
+        hold_engaged, manual, position, 80.0f * DT_CTRL);
+  }
   u_throttle = ESC_IDLE + pid_climb(alt_kf_get_climb_cms(), climb_sp_cms); //1150 thay cho ESC_IDLE
-  u_roll  = pid_rate_roll (rate_roll_dps,  pid_tilt_roll (roll_deg,  roll_sp_deg));
-  u_pitch = pid_rate_pitch(rate_pitch_dps, pid_tilt_pitch(pitch_deg, pitch_sp_deg));
+  u_roll  = pid_rate_roll (rate_roll_dps,  pid_tilt_roll (roll_deg,  command.roll));
+  u_pitch = pid_rate_pitch(rate_pitch_dps, pid_tilt_pitch(pitch_deg, command.pitch));
   u_yaw   = pid_rate_yaw  (rate_yaw_dps,   yaw_rate_sp_dps);
 }
 
 void mode_failsafe() {
-  u_throttle = ESC_IDLE + pid_climb(alt_kf_get_climb_cms(), FAILSAFE_DESCENT_CMS);
+  if (landing_out.phase == landing_control::FlightPhase::landed) {
+    pid_reset_all();
+    u_throttle = ESC_MIN_ARMED;
+    u_roll = 0.0f;
+    u_pitch = 0.0f;
+    u_yaw = 0.0f;
+    return;
+  }
+  if (landing_out.phase == landing_control::FlightPhase::landing) {
+    u_throttle = static_cast<int>(landing_out.landing_throttle + 0.5f);
+    if (u_throttle <= ESC_MIN_ARMED + 20) pid_bleed_integrators();
+  } else {
+    u_throttle = ESC_IDLE + pid_climb(alt_kf_get_climb_cms(), FAILSAFE_DESCENT_CMS);
+  }
   u_roll  = pid_rate_roll (rate_roll_dps,  pid_tilt_roll (roll_deg,  0));
   u_pitch = pid_rate_pitch(rate_pitch_dps, pid_tilt_pitch(pitch_deg, 0));
   u_yaw   = pid_rate_yaw  (rate_yaw_dps,   0);
@@ -254,12 +594,15 @@ int rc_switch_position(int ch_value) {
 }
 
 void rc_fetch_and_map() {
+  static uint32_t rc_snapshot_ms = 0;
   if (xSemaphoreTake(mtx_rc, 0) == pdTRUE) {
     rc_ok = shared_rc_ok;
+    rc_snapshot_ms = shared_rc_update_ms;
     for (int i = 1; i <= 16; i++) rc_ch[i] = shared_rc_ch[i];
     xSemaphoreGive(mtx_rc);
+    for (int i = 5; i <= 8; i++) rc_ch[i] = rc_switch_position(rc_ch[i]);
   }
-  for (int i = 5; i <= 8; i++) rc_ch[i] = rc_switch_position(rc_ch[i]);
+  if (uint32_t(millis() - rc_snapshot_ms) > 200U) rc_ok = false;
 
   const float a = 0.05f;
   roll_sp_deg     = roll_sp_deg     * (1 - a) + ( float(rc_ch[CH_ROLL]     - 1500) / (500.0f / LIM_TILT_DEG))        * a;
@@ -325,6 +668,9 @@ void telemetry_snapshot(uint64_t sample_time_us) {
   tlm_loop_us     = loop_period_us;
 
   tlm_mtf = mtf_local;
+  tlm_flow_comp = flow_comp;
+  tlm_tof_diagnostic = tof_diagnostic.result();
+  tlm_position_shadow = position_shadow_telemetry;
   tlm_mtf_valid = mtf_healthy;
   tlm_mtf_sample_ms = mtf_local_sample_ms;
 

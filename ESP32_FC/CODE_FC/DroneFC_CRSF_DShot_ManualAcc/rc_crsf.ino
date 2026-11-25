@@ -259,7 +259,7 @@ void rc_telemetry_update()
     uint8_t frame[20] = { CRSF_ADDR_FC, 0, 0 };
     uint8_t payload_size = 0;
     const uint8_t current_slot = slot;
-    slot = (slot + 1) % 4;
+    slot = (slot + 1) % 5;
     if (current_slot == 0) {
         if (!isfinite(pitch) || !isfinite(roll)) return;
         frame[2] = 0x1e;
@@ -270,6 +270,31 @@ void rc_telemetry_update()
         crsf_put_u16(&frame[7], 0);
         payload_size = 6;
     } else if (current_slot == 1) {
+#ifdef ENABLE_ESC_TELEMETRY
+        EscTelemetryData esc_telem;
+        if (esc_telemetry_get(&esc_telem)) {
+            frame[2] = 0x08; // CRSF_FRAMETYPE_BATTERY_SENSOR
+            uint16_t v_dV = (uint16_t)constrain((int)lroundf(esc_telem.voltage_v * 10.0f), 0, 65535); // 0.1V
+            uint16_t c_dA = (uint16_t)constrain((int)lroundf(esc_telem.current_a * 10.0f), 0, 65535); // 0.1A
+            uint32_t cap_mah = esc_telem.consumption_mah;
+            // Pin 3S 2200mAh: tính phần trăm pin còn lại
+            int rem = 100 - (int)((cap_mah * 100) / 2200);
+            uint8_t rem_pct = (uint8_t)constrain(rem, 0, 100);
+
+            crsf_put_u16(&frame[3], v_dV);
+            crsf_put_u16(&frame[5], c_dA);
+            frame[7] = (cap_mah >> 16) & 0xff;
+            frame[8] = (cap_mah >> 8) & 0xff;
+            frame[9] = cap_mah & 0xff;
+            frame[10] = rem_pct;
+            payload_size = 8;
+        } else {
+            return;
+        }
+#else
+        return;
+#endif
+    } else if (current_slot == 2) {
         if (!baro_healthy || !isfinite(altitude)) return;
         frame[2] = 0x09;
         const int32_t altitude_dm = lroundf(constrain(altitude / 10.0f, -10000.0f, 327655.0f));
@@ -281,7 +306,7 @@ void rc_telemetry_update()
         }
         crsf_put_u16(&frame[3], packed);
         payload_size = 2;
-    } else if (current_slot == 2) {
+    } else if (current_slot == 3) {
         if (!baro_healthy || !isfinite(climb)) return;
         frame[2] = 0x07;
         climb = constrain(climb, -32768.0f, 32767.0f);
