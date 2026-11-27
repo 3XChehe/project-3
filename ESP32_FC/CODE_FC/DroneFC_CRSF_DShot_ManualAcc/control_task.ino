@@ -108,9 +108,19 @@ void tof_diagnostic_update(uint64_t now_us) {
   tof_diagnostic.expire(now_us);
 }
 
+static float median3f(float a, float b, float c) {
+  if (a > b) { float t = a; a = b; b = t; }
+  if (b > c) { b = c; }
+  if (a > b) { b = a; }
+  return b;
+}
+
 void flow_comp_process(const MtfData &frame) {
   static MtfData previous = {};
   static bool have_previous = false;
+  static float flow_x_hist[2] = {0.0f, 0.0f};
+  static float flow_y_hist[2] = {0.0f, 0.0f};
+  static uint8_t flow_hist_count = 0;
   FlowCompensation result = {};
   result.time_us = frame.last_flow_time_us;
   result.frame_count = frame.flow_frame_count;
@@ -146,18 +156,46 @@ void flow_comp_process(const MtfData &frame) {
   result.height_m = h;
 
   // 3. Van toc quang luu MicoLink (cm/s @ 1m -> chia 100 de ra m/s @ 1m, roi nhan voi chieu cao h)
-  const float raw_x_1m = ((float)frame.flow_x_raw - MTF_FLOW_BIAS_X_RAW) / 100.0f;
-  const float raw_y_1m = ((float)frame.flow_y_raw - MTF_FLOW_BIAS_Y_RAW) / 100.0f;
+  // Loc Median 3 mau de loai bo xung nhieu gai (outlier) tu Optical Flow truoc khi tru Gyro
+  const bool flow_seq_ok = have_previous &&
+                           (frame.flow_frame_count - previous.flow_frame_count == 1) &&
+                           (frame.error_count == previous.error_count);
+  if (!flow_seq_ok) flow_hist_count = 0;
+  const float fx_cur = (float)frame.flow_x_raw;
+  const float fy_cur = (float)frame.flow_y_raw;
+  float fx_med = fx_cur;
+  float fy_med = fy_cur;
+  if (flow_hist_count >= 2) {
+    fx_med = median3f(flow_x_hist[0], flow_x_hist[1], fx_cur);
+    fy_med = median3f(flow_y_hist[0], flow_y_hist[1], fy_cur);
+    flow_x_hist[0] = flow_x_hist[1];
+    flow_y_hist[0] = flow_y_hist[1];
+    flow_x_hist[1] = fx_cur;
+    flow_y_hist[1] = fy_cur;
+  } else {
+    flow_x_hist[flow_hist_count] = fx_cur;
+    flow_y_hist[flow_hist_count] = fy_cur;
+    ++flow_hist_count;
+  }
+  const float raw_x_1m = (fx_med - MTF_FLOW_BIAS_X_RAW) / 100.0f;
+  const float raw_y_1m = (fy_med - MTF_FLOW_BIAS_Y_RAW) / 100.0f;
   const position_hold_shadow::FlowBody body_flow = position_hold_shadow::sensor_to_body(raw_x_1m, raw_y_1m);
   result.flow_x_mps = body_flow.forward * h * MTF_FLOW_SCALE;
   result.flow_y_mps = body_flow.right * h * MTF_FLOW_SCALE;
 
-  // 4. Lay toc do goc Gyro dong bo (deg/s)
+  // 4. Lay toc do goc Gyro dong bo (deg/s), co bu tre quang hoc/UART cua MTF-01
   float gyro_roll_dps = 0.0f, gyro_pitch_dps = 0.0f, gyro_yaw_dps = 0.0f;
   bool gyro_ok = false;
   if (have_previous && previous.last_flow_time_us < frame.last_flow_time_us) {
-    gyro_ok = flow_gyro_history.average(previous.last_flow_time_us, frame.last_flow_time_us,
-                                        gyro_roll_dps, gyro_pitch_dps, gyro_yaw_dps);
+    if (previous.last_flow_time_us > MTF_FLOW_DELAY_US) {
+      gyro_ok = flow_gyro_history.average(previous.last_flow_time_us - MTF_FLOW_DELAY_US,
+                                          frame.last_flow_time_us - MTF_FLOW_DELAY_US,
+                                          gyro_roll_dps, gyro_pitch_dps, gyro_yaw_dps);
+    }
+    if (!gyro_ok) {
+      gyro_ok = flow_gyro_history.average(previous.last_flow_time_us, frame.last_flow_time_us,
+                                          gyro_roll_dps, gyro_pitch_dps, gyro_yaw_dps);
+    }
   }
   if (!gyro_ok) {
     // Fallback: lay truc tiep gia tri Gyro tuc thoi cua IMU
@@ -263,7 +301,8 @@ void position_shadow_update(uint64_t now_us) {
       true, flow_comp.velocity_x_mps, flow_comp.velocity_y_mps,
       flow_shadow_yaw_rate_dps * DEG_TO_RAD, flow_comp.dt_s,
       constrain(POSITION_PITCH_STICK_FORWARD_SIGN * (rc_ch[CH_PITCH] - 1500) / 500.0f, -1.0f, 1.0f),
-      constrain((rc_ch[CH_ROLL] - 1500) / 500.0f, -1.0f, 1.0f)
+      constrain((rc_ch[CH_ROLL] - 1500) / 500.0f, -1.0f, 1.0f),
+      flow_comp.quality
     };
     if (controller.update(input).state == position_hold_shadow::State::invalid) {
       reasons |= 256U;
@@ -508,17 +547,23 @@ void mode_alt_hold() {
     return;
   }
   const position_hold_state::AttitudeCommand manual = {roll_sp_deg, pitch_sp_deg};
-  const position_hold_state::AttitudeCommand position = {
-    position_shadow_telemetry.roll_deg, position_shadow_telemetry.pitch_deg
-  };
+  static position_hold_state::AttitudeCommand pos_smooth = {0.0f, 0.0f};
   const bool stick_moving = rc_position_stick_moving();
   position_hold_state::AttitudeCommand command = manual;
   if (stick_moving) {
     position_transition.reset();
+    pos_smooth = manual;
   } else {
     const bool hold_engaged = armed && rc_ok && position_shadow_telemetry.active;
+    if (hold_engaged) {
+      const float a_pos = 0.04f;  // Lam muot tin hieu flow 50-100Hz len 500Hz
+      pos_smooth.roll  = pos_smooth.roll  * (1.0f - a_pos) + position_shadow_telemetry.roll_deg  * a_pos;
+      pos_smooth.pitch = pos_smooth.pitch * (1.0f - a_pos) + position_shadow_telemetry.pitch_deg * a_pos;
+    } else {
+      pos_smooth = manual;
+    }
     command = position_transition.update(
-        hold_engaged, manual, position, 80.0f * DT_CTRL);
+        hold_engaged, manual, pos_smooth, 35.0f * DT_CTRL);
   }
   u_throttle = ESC_IDLE + pid_climb(alt_kf_get_climb_cms(), climb_sp_cms); //1150 thay cho ESC_IDLE
   u_roll  = pid_rate_roll (rate_roll_dps,  pid_tilt_roll (roll_deg,  command.roll));

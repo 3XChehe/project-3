@@ -194,6 +194,7 @@ const float I_LIM_CLIMB = 700.0f, P_LIM_CLIMB = 200.0f;
 #define MTF_FLOW_SCALE      1.0f // MicoLink scale factor (1.0f = 100% nominal)
 #define MTF_GYRO_X_SIGN     1.0f
 #define MTF_GYRO_Y_SIGN     1.0f
+#define MTF_FLOW_DELAY_US   15000ULL  // Bu tre anh + UART MTF-01 khi dong bo Gyro (us)
 #define POSITION_PITCH_STICK_FORWARD_SIGN -1.0f
 #define POSITION_PITCH_FORWARD_SIGN        1.0f
 #define POSITION_ROLL_RIGHT_SIGN           1.0f

@@ -2,6 +2,7 @@
 #define POSITION_HOLD_SHADOW_H
 
 #include <cmath>
+#include <cstdint>
 
 // Body X points forward, Y right; positive yaw rotates X toward Y.
 namespace position_hold_shadow {
@@ -19,6 +20,7 @@ struct Input {
     double dt_s;
     double pitch_stick;          // positive commands forward
     double roll_stick;           // positive commands right
+    uint8_t flow_quality;        // MTF-01 flow quality (0..255)
 };
 
 struct Output {
@@ -40,9 +42,10 @@ public:
     static constexpr double velocity_gain_rad_per_mps = 0.16;
     static constexpr double velocity_i_gain_rad_per_m = 0.06;
     static constexpr double max_integral_rad = 0.06;
-    static constexpr double velocity_lpf_tau_s = 0.03;
+    static constexpr double velocity_lpf_tau_min_s = 0.045;
+    static constexpr double velocity_lpf_tau_max_s = 0.09;
     static constexpr double max_angle_rad = 0.12;
-    static constexpr double max_slew_rad_s = 1.2;
+    static constexpr double max_slew_rad_s = 0.5;
     static constexpr double max_target_error_m = 2.0;
 
     Controller() { reset(); }
@@ -73,7 +76,13 @@ public:
             vel_y_filt_ = in.velocity_y_mps;
             has_vel_filt_ = true;
         } else {
-            const double alpha = in.dt_s / (velocity_lpf_tau_s + in.dt_s);
+            double tau = velocity_lpf_tau_min_s;
+            if (in.flow_quality < 100) {
+                const double q = in.flow_quality <= 20 ? 20.0 : static_cast<double>(in.flow_quality);
+                const double blend = (100.0 - q) / 80.0;
+                tau = velocity_lpf_tau_min_s + blend * (velocity_lpf_tau_max_s - velocity_lpf_tau_min_s);
+            }
+            const double alpha = in.dt_s / (tau + in.dt_s);
             vel_x_filt_ += alpha * (in.velocity_x_mps - vel_x_filt_);
             vel_y_filt_ += alpha * (in.velocity_y_mps - vel_y_filt_);
         }
