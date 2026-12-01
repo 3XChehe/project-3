@@ -167,13 +167,6 @@ class LandingDetector {
     return (now_us - since_us) >= req_us;
   }
 
-  bool is_attitude_quiet(const LandingInput &in) const {
-    return isfinite(in.roll_deg) && isfinite(in.pitch_deg) &&
-           isfinite(in.rate_roll_dps) && isfinite(in.rate_pitch_dps) &&
-           fabsf(in.roll_deg) < 12.0f && fabsf(in.pitch_deg) < 12.0f &&
-           fabsf(in.rate_roll_dps) < 15.0f && fabsf(in.rate_pitch_dps) < 15.0f;
-  }
-
   void handle_landed(const LandingInput &in, LandingOutput &out) {
     landing_throttle_ = static_cast<float>(cfg_.esc_min_armed);
     const bool want_takeoff = !in.failsafe && in.rc_ok && (in.throttle_us >= cfg_.takeoff_thr_us);
@@ -200,8 +193,7 @@ class LandingDetector {
     // Fallback khi mat ToF trong luc failsafe: tu chot landed neu ga da cham day va dung yen
     const bool fallback_idle = in.failsafe && !in.tof_valid &&
                                in.current_throttle <= (cfg_.esc_min_armed + 1) &&
-                               isfinite(in.vz_cms) && fabsf(in.vz_cms) < 8.0f &&
-                               isfinite(in.acc_earth_z_g) && fabsf(in.acc_earth_z_g) < 0.08f;
+                               isfinite(in.vz_cms) && fabsf(in.vz_cms) < 8.0f;
     if (sustained(fallback_idle, in.now_us, land_fallback_since_us_, cfg_.land_fallback_confirm_us)) {
       phase_ = FlightPhase::landed;
       landing_throttle_ = static_cast<float>(cfg_.esc_min_armed);
@@ -223,11 +215,10 @@ class LandingDetector {
     landing_throttle_ -= cfg_.landing_slew_per_s * dt_s;
     landing_throttle_ = clamp_throttle(landing_throttle_);
 
-    // Nhanh 1: Xac nhan cham san bang ToF + Vz + do on dinh than may
+    // Nhanh 1: Xac nhan cham san bang ToF + Vz (khong dung IMU de ho tro dap mat nghieng)
     const bool tof_touchdown = in.tof_valid && isfinite(in.tof_m) &&
                                in.tof_m <= cfg_.land_tof_max_m &&
-                               isfinite(in.vz_cms) && fabsf(in.vz_cms) < 12.0f &&
-                               is_attitude_quiet(in);
+                               isfinite(in.vz_cms) && fabsf(in.vz_cms) < 12.0f;
     if (sustained(tof_touchdown, in.now_us, land_tof_since_us_, cfg_.land_tof_confirm_us)) {
       phase_ = FlightPhase::landed;
       landing_throttle_ = static_cast<float>(cfg_.esc_min_armed);
@@ -238,8 +229,7 @@ class LandingDetector {
 
     // Nhanh 2: Cham day ga (phong khi ToF bi che hoac sai so)
     const bool bottom_touchdown = (landing_throttle_ <= static_cast<float>(cfg_.esc_min_armed) + 1.0f) &&
-                                  isfinite(in.vz_cms) && fabsf(in.vz_cms) < 8.0f &&
-                                  isfinite(in.acc_earth_z_g) && fabsf(in.acc_earth_z_g) < 0.08f;
+                                  isfinite(in.vz_cms) && fabsf(in.vz_cms) < 8.0f;
     if (sustained(bottom_touchdown, in.now_us, land_bottom_since_us_, cfg_.land_bottom_confirm_us)) {
       phase_ = FlightPhase::landed;
       landing_throttle_ = static_cast<float>(cfg_.esc_min_armed);

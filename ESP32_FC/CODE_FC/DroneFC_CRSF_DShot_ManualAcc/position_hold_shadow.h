@@ -42,7 +42,7 @@ public:
     static constexpr double velocity_gain_rad_per_mps = 0.16;
     static constexpr double velocity_i_gain_rad_per_m = 0.06;
     static constexpr double max_integral_rad = 0.06;
-    static constexpr double velocity_lpf_tau_min_s = 0.045;
+    static constexpr double velocity_lpf_tau_min_s = 0.02;
     static constexpr double velocity_lpf_tau_max_s = 0.09;
     static constexpr double max_angle_rad = 0.12;
     static constexpr double max_slew_rad_s = 0.5;

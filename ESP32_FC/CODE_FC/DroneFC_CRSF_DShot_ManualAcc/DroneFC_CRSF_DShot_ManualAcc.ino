@@ -48,6 +48,7 @@
 // ============================================================================
 
 #include "types.h"
+#include "horizontal_imu_flow_estimator.h"
 #include "tof_diagnostic.h"
 #include "landing_detector.h"
 #include <esp_timer.h>
@@ -224,6 +225,7 @@ const float I_LIM_CLIMB = 700.0f, P_LIM_CLIMB = 200.0f;
 // #define DEBUG_MTF           // Chi tiet ToF + Optical Flow MTF-01 (MicoLink) dang text
 // #define DEBUG_MTF_PLOTTER   // Dang do thi Serial Plotter de kiem tra bu Gyro (FlowX, GyroX, ResX,...)
 // #define DEBUG_POSITION_SHADOW
+// #define DEBUG_IMU_FLOW_SHADOW
 // #define DEBUG_RC            // giá trị các kênh tay điều khiển
 // #define DEBUG_ACC_OFFSET    // để kiểm tra kết quả bù lệch (drone phẳng: X~0, Y~0, Z~1)
 // #define DEBUG_LOOP_TIME     // chu kì vòng điều khiển, phải luôn ~2000 us
@@ -235,7 +237,7 @@ const float I_LIM_CLIMB = 700.0f, P_LIM_CLIMB = 200.0f;
 #endif
 #if !defined(DEBUG_ATTITUDE) && !defined(DEBUG_RATE) && !defined(DEBUG_ALTITUDE) && !defined(DEBUG_MTF) && \
     !defined(DEBUG_MTF_PLOTTER) && !defined(DEBUG_RC) && !defined(DEBUG_ACC_OFFSET) && !defined(DEBUG_LOOP_TIME) && \
-    !defined(DEBUG_ESC_TELEM) && !defined(DEBUG_POSITION_SHADOW) && !defined(CALIBRATE_ACCEL)
+    !defined(DEBUG_ESC_TELEM) && !defined(DEBUG_POSITION_SHADOW) && !defined(DEBUG_IMU_FLOW_SHADOW) && !defined(CALIBRATE_ACCEL)
 #define DEBUG_ACC_OFFSET
 #endif
 // ============================================================================
@@ -294,6 +296,7 @@ MtfData tlm_mtf = {};
 FlowCompensation tlm_flow_comp = {};
 TofDiagnosticResult tlm_tof_diagnostic = {};
 PositionShadowTelemetry tlm_position_shadow = {};
+horizontal_imu_flow_estimator::Status tlm_imu_flow_shadow = {};
 bool tlm_mtf_valid = false;
 uint32_t tlm_mtf_sample_ms = 0;
 
@@ -591,5 +594,23 @@ void debug_print()
 #endif
 
   xSemaphoreGive(mtx_tlm);
+#endif
+#ifdef DEBUG_IMU_FLOW_SHADOW
+  static uint32_t imu_flow_print_div = 0;
+  if (++imu_flow_print_div % 50 == 0 && xSemaphoreTake(mtx_tlm, 0) == pdTRUE) {
+    const horizontal_imu_flow_estimator::Status snapshot = tlm_imu_flow_shadow;
+    xSemaphoreGive(mtx_tlm);
+    Serial.printf("[IMU_FLOW] valid:%u reason:%u age_us:%llu p_m:%+.3f,%+.3f v_mps:%+.3f,%+.3f yaw_rad:%+.3f innov:%+.3f,%+.3f pred:%llu seen:%llu accepted:%llu rejected:%llu duplicate:%llu reset:%llu\r\n",
+                  (unsigned)snapshot.valid, (unsigned)snapshot.reason,
+                  (unsigned long long)snapshot.flow_age_us,
+                  snapshot.x_m, snapshot.y_m, snapshot.vx_mps, snapshot.vy_mps,
+                  snapshot.yaw_rad, snapshot.innovation_x_mps, snapshot.innovation_y_mps,
+                  (unsigned long long)snapshot.predictions,
+                  (unsigned long long)snapshot.flow_seen,
+                  (unsigned long long)snapshot.flow_accepted,
+                  (unsigned long long)snapshot.flow_rejected,
+                  (unsigned long long)snapshot.flow_duplicates,
+                  (unsigned long long)snapshot.resets);
+  }
 #endif
 }

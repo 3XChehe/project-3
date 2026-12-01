@@ -68,6 +68,7 @@ bool flow_has_pending = false;
 TofDiagnostic tof_diagnostic;
 TofAttitudeHistory tof_attitude_history;
 PositionShadowTelemetry position_shadow_telemetry = {};
+horizontal_imu_flow_estimator::Status imu_flow_shadow_telemetry = {};
 position_hold_state::AttitudeTransition position_transition;
 MtfData tof_pending = {};
 bool tof_has_pending = false;
@@ -275,6 +276,30 @@ static bool rc_position_stick_moving() {
   return (abs(rc_ch[CH_ROLL] - 1500) > 25) || (abs(rc_ch[CH_PITCH] - 1500) > 25);
 }
 
+void imu_flow_shadow_update(uint64_t now_us) {
+  static horizontal_imu_flow_estimator::Estimator estimator;
+  static uint64_t last_flow_us = 0;
+  const horizontal_imu_flow_estimator::Imu imu = {
+    now_us, acc_x_g, acc_y_g, acc_z_g, roll_deg * DEG_TO_RAD,
+    pitch_deg * DEG_TO_RAD, rate_pitch_dps * DEG_TO_RAD, rate_yaw_dps * DEG_TO_RAD
+  };
+  horizontal_imu_flow_estimator::Flow flow = {};
+  const horizontal_imu_flow_estimator::Flow *sample = nullptr;
+  if (flow_comp.time_us && flow_comp.time_us != last_flow_us) {
+    const TofDiagnosticResult &range = tof_diagnostic.result();
+    const bool range_fresh = range.status == TOF_STABLE_EXPERIMENTAL &&
+                             range.projection_available && range.time_us &&
+                             now_us >= range.time_us && now_us - range.time_us <= 200000;
+    flow.timestamp_us = flow_comp.time_us;
+    flow.body_x_mps = flow_comp.velocity_x_mps;
+    flow.body_y_mps = flow_comp.velocity_y_mps;
+    flow.quality_ok = flow_shadow_reasons == 0 && flow_comp.velocity_experimental && range_fresh;
+    sample = &flow;
+    last_flow_us = flow_comp.time_us;
+  }
+  imu_flow_shadow_telemetry = estimator.update(imu, sample);
+}
+
 void position_shadow_update(uint64_t now_us) {
   static position_hold_shadow::Controller controller;
   static position_hold_state::StateMachine machine;
@@ -296,17 +321,35 @@ void position_shadow_update(uint64_t now_us) {
   const bool fresh = flow_comp.time_us && flow_comp.time_us != last_processed_us;
   const bool stick_moving = rc_position_stick_moving();
   position_hold_state::State state = machine.update(requested, reasons == 0, fresh, now_us);
-  if (state == position_hold_state::State::active && !stick_moving && fresh && reasons == 0) {
-    position_hold_shadow::Input input = {
-      true, flow_comp.velocity_x_mps, flow_comp.velocity_y_mps,
-      flow_shadow_yaw_rate_dps * DEG_TO_RAD, flow_comp.dt_s,
-      constrain(POSITION_PITCH_STICK_FORWARD_SIGN * (rc_ch[CH_PITCH] - 1500) / 500.0f, -1.0f, 1.0f),
-      constrain((rc_ch[CH_ROLL] - 1500) / 500.0f, -1.0f, 1.0f),
-      flow_comp.quality
-    };
-    if (controller.update(input).state == position_hold_shadow::State::invalid) {
-      reasons |= 256U;
-      state = machine.update(requested, false, false, now_us);
+  if (state == position_hold_state::State::active && !stick_moving && reasons == 0) {
+    const bool use_imu_flow = imu_flow_shadow_telemetry.valid &&
+                              isfinite(imu_flow_shadow_telemetry.vx_mps) &&
+                              isfinite(imu_flow_shadow_telemetry.vy_mps) &&
+                              isfinite(imu_flow_shadow_telemetry.yaw_rad);
+    if (use_imu_flow || fresh) {
+      double vx_body = flow_comp.velocity_x_mps;
+      double vy_body = flow_comp.velocity_y_mps;
+      double yaw_rate_rad_s = flow_shadow_yaw_rate_dps * DEG_TO_RAD;
+      double dt_s = flow_comp.dt_s;
+      if (use_imu_flow) {
+        const double cy = cos(imu_flow_shadow_telemetry.yaw_rad);
+        const double sy = sin(imu_flow_shadow_telemetry.yaw_rad);
+        vx_body =  cy * imu_flow_shadow_telemetry.vx_mps + sy * imu_flow_shadow_telemetry.vy_mps;
+        vy_body = -sy * imu_flow_shadow_telemetry.vx_mps + cy * imu_flow_shadow_telemetry.vy_mps;
+        yaw_rate_rad_s = rate_yaw_dps * DEG_TO_RAD;
+        dt_s = DT_CTRL;
+      }
+      position_hold_shadow::Input input = {
+        true, vx_body, vy_body,
+        yaw_rate_rad_s, dt_s,
+        constrain(POSITION_PITCH_STICK_FORWARD_SIGN * (rc_ch[CH_PITCH] - 1500) / 500.0f, -1.0f, 1.0f),
+        constrain((rc_ch[CH_ROLL] - 1500) / 500.0f, -1.0f, 1.0f),
+        flow_comp.quality
+      };
+      if (controller.update(input).state == position_hold_shadow::State::invalid) {
+        reasons |= 256U;
+        state = machine.update(requested, false, false, now_us);
+      }
     }
   }
   if (state != position_hold_state::State::active || stick_moving) {
@@ -364,6 +407,7 @@ void control_task(void *parameter) {
     mtf_fetch_shared();
     tof_diagnostic_update(gyro_time_us);
     flow_comp_update(gyro_time_us);
+    imu_flow_shadow_update(gyro_time_us);
     baro_correction_used = alt_kf_update(baro_alt_m, acc_earth_z_g,
                                          baro_is_new && baro_healthy);
 
@@ -556,7 +600,7 @@ void mode_alt_hold() {
   } else {
     const bool hold_engaged = armed && rc_ok && position_shadow_telemetry.active;
     if (hold_engaged) {
-      const float a_pos = 0.04f;  // Lam muot tin hieu flow 50-100Hz len 500Hz
+      const float a_pos = 0.10f;  // Lam muot nhe tin hieu IMU+Flow 500Hz
       pos_smooth.roll  = pos_smooth.roll  * (1.0f - a_pos) + position_shadow_telemetry.roll_deg  * a_pos;
       pos_smooth.pitch = pos_smooth.pitch * (1.0f - a_pos) + position_shadow_telemetry.pitch_deg * a_pos;
     } else {
@@ -716,6 +760,7 @@ void telemetry_snapshot(uint64_t sample_time_us) {
   tlm_flow_comp = flow_comp;
   tlm_tof_diagnostic = tof_diagnostic.result();
   tlm_position_shadow = position_shadow_telemetry;
+  tlm_imu_flow_shadow = imu_flow_shadow_telemetry;
   tlm_mtf_valid = mtf_healthy;
   tlm_mtf_sample_ms = mtf_local_sample_ms;
 
